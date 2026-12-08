@@ -119,9 +119,24 @@ Check(OwnerResolver.ResolveCurrentTurn(true, false, 1, 2, 2) == 2,
     "native TurnState + unlocked Red hand is never overridden by stale/banked Blue timer");
 Check(OwnerResolver.ResolveCurrentTurn(false, true, 2, 1, 1) == 1,
     "native MaskedMove + unlocked Blue hand is never overridden by stale/banked Red timer");
-Check(OwnerResolver.ParseTimerSeconds("00:15") == 15 && OwnerResolver.ParseTimerSeconds("1:05") == 65
+Check(OwnerResolver.ParseTimerSeconds("94:58") == 95 && OwnerResolver.ParseTimerSeconds("93:99") == 94
+    && OwnerResolver.ParseTimerSeconds("00:15") == 1 && OwnerResolver.ParseTimerSeconds("12:30") == 12
     && OwnerResolver.ParseTimerSeconds("00:00") == null && OwnerResolver.ParseTimerSeconds("--:--") == null,
-    "PvP clock parser extracts positive seconds and ignores 00:00 or placeholder text");
+    "PvP SS:CC clock parser handles seconds:centiseconds including 60..99 centiseconds");
+// Regression for real 0.1.5 log bug: after direct FireCallback play on placed=0->1 (Red first),
+// client TurnState=1 and Red unlocked=0/4 stay stale during Blue's turn, so parity MUST enforce Blue's turn!
+Check(OwnerResolver.ResolveCurrentTurn(false, true, 1, 2, 2, placed: 1, blueInHand: 5, redInHand: 4, latchedFirstPlayer: 2) == 1,
+    "stale TurnState=1 after Red plays placed=0->1 still resolves to Blue opponent turn");
+Check(OwnerResolver.ResolveCurrentTurn(false, true, 1, 2, 2, placed: 2, blueInHand: 4, redInHand: 4, latchedFirstPlayer: 2) == 2,
+    "after Blue replies placed=1->2, Red-first parity restores Red turn");
+Check(OwnerResolver.ResolveCurrentTurn(false, true, 1, 2, 2, placed: 2, blueInHand: 4, redInHand: 4, latchedFirstPlayer: 1) == 1,
+    "when Blue went first and Red played placed=1->2 with stale TurnState=1, parity enforces Blue turn");
+Check(OwnerResolver.ResolveCurrentTurn(false, true, 1, 2, 2, placed: 3, blueInHand: 3, redInHand: 4, latchedFirstPlayer: 1) == 2,
+    "when Blue went first and Blue plays placed=2->3, parity restores Red turn");
+Check(MoveRequest.From(unknown, true, 3, [1, 2, 3, 4, 5]).NpcIds.Length == 5,
+    "explicit PvP meta opponent pool is transmitted when opponent has hidden cards");
+Check(MoveRequest.From(blue, true, 3, [1, 2, 3, 4, 5]).NpcIds.Length == 0,
+    "PvP All-Open match with no hidden opponent cards sends empty opponent pool");
 Check(Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 12, true) - 8.0) < 0.01
     && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 4, true) - 0.5) < 0.01
     && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, null, true) - 5.0) < 0.01

@@ -9,8 +9,8 @@ namespace SirenTriad.Runtime;
 public enum PlayOutcome
 {
     RejectedBeforeSend,
-    Sent,
-    CallbackFailed,
+    Submitted,
+    SubmittedUnconfirmed,
 }
 
 public sealed record ReadDiagnostics(
@@ -22,6 +22,7 @@ public sealed record ReadDiagnostics(
     int BlueUnlockedCount,
     int RedUnlockedCount,
     int LatchedSessionOwner,
+    int FirstPlayer,
     int? BlueTimerSeconds,
     int? RedTimerSeconds,
     bool TurnBannerBlocking,
@@ -41,8 +42,10 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
     private int lastCount;
     private string lastNames = "";
     private int sessionOwner;
+    private int sessionFirstPlayer;
     private DateTime? bannerBlockedSince;
 
+    public GameCatalog Catalog => catalog;
     public string Status { get; private set; } = "等待幻卡对局";
     public int? ActiveTurnSecondsLeft { get; private set; }
     public ReadDiagnostics? LastDiagnostics { get; private set; }
@@ -56,6 +59,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             lastCount = 0;
             lastNames = "";
             sessionOwner = 0;
+            sessionFirstPlayer = 0;
             bannerBlockedSince = null;
             ActiveTurnSecondsLeft = null;
             Status = "等待幻卡对局";
@@ -110,11 +114,17 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         {
             session++;
             sessionOwner = 0;
+            sessionFirstPlayer = 0;
             bannerBlockedSince = null;
         }
         lastAddress = (nint)addon; lastCount = count; lastNames = names;
 
         if (unlockedHandOwner is 1 or 2) sessionOwner = unlockedHandOwner;
+
+        var blueInHand = blue.Count(c => c.Present);
+        var redInHand = red.Count(c => c.Present);
+        if (blueInHand + redInHand + count == 10 && blueInHand != redInHand && sessionFirstPlayer == 0)
+            sessionFirstPlayer = blueInHand < redInHand ? 1 : 2;
 
         var playerMatch = npcIds.Length == 0;
         var local = objects.LocalPlayer?.Name.ToString() ?? "";
@@ -125,7 +135,9 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         var redTimerSec = ReadTimerSeconds(addon->GetTextNodeById(170));
         var blueTimer = blueTimerSec is > 0;
         var redTimer = redTimerSec is > 0;
-        var current = OwnerResolver.ResolveCurrentTurn(blueTimer, redTimer, (byte)addon->TurnState, unlockedHandOwner, owner);
+        var current = OwnerResolver.ResolveCurrentTurn(
+            blueTimer, redTimer, (byte)addon->TurnState, unlockedHandOwner, owner,
+            count, blueInHand, redInHand, sessionFirstPlayer);
         ActiveTurnSecondsLeft = owner == 1 ? blueTimerSec : owner == 2 ? redTimerSec : null;
 
         var hasBannerText = DescendantText(addon->RootNode, 0).Any(t =>
@@ -145,11 +157,11 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         }
 
         LastDiagnostics = new ReadDiagnostics(local, blueName, redName, atkBlueName, atkRedName,
-            blueUnlocked, redUnlocked, sessionOwner, blueTimerSec, redTimerSec, bannerBlocking, (byte)addon->TurnState);
+            blueUnlocked, redUnlocked, sessionOwner, sessionFirstPlayer, blueTimerSec, redTimerSec, bannerBlocking, (byte)addon->TurnState);
 
         var problem = "";
         if (owner == 0) problem = "无法确认我方颜色；可在设置中指定蓝方或红方";
-        else if (blue.Count(c => c.Present) + red.Count(c => c.Present) + count != 10) problem = "等待发牌／翻牌动画稳定";
+        else if (blueInHand + redInHand + count != 10) problem = "等待发牌／翻牌动画稳定";
         else if (board.Any(c => c.Present && (!c.Known || c.Owner is not (1 or 2)))) problem = "棋盘数据尚未完整";
         else if ((owner == 2 ? red : blue).Any(c => c.Present && !c.Known)) problem = "我方存在未识别手牌";
         else if (bannerBlocking) problem = "等待回合提示动画结束";
@@ -205,7 +217,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         var values = stackalloc AtkValue[2];
         values[0] = new AtkValue { Type = AtkValueType.Int, Int = 14 };
         values[1] = new AtkValue { Type = AtkValueType.UInt, UInt = (uint)(move.BoardSlot | (move.HandSlot << 16)) };
-        return addon->FireCallback(2, values, false) ? PlayOutcome.Sent : PlayOutcome.CallbackFailed;
+        return addon->FireCallback(2, values, false) ? PlayOutcome.Submitted : PlayOutcome.SubmittedUnconfirmed;
     }
 
     private static string ReadAtkString(AddonTripleTriad* addon, int index)

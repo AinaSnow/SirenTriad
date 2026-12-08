@@ -12,6 +12,7 @@ public sealed class Configuration : IPluginConfiguration
     public float ThinkSeconds = 3;
     public bool NpcEnabled = true;
     public bool PlayerEnabled = true;
+    public bool PvpMetaOpponentPool = true;
     public int OwnerOverride;
     public int BattlehallDeckSlot;
     public int BattlehallMaxMatches;

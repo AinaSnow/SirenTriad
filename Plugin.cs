@@ -384,6 +384,7 @@ public sealed class Plugin : IDalamudPlugin
         changed |= ImGui.SliderFloat("思考秒数", ref config.ThinkSeconds, 0.5f, 10, "%.1f");
         changed |= ImGui.Checkbox("NPC 对局", ref config.NpcEnabled);
         changed |= ImGui.Checkbox("玩家／未知对手对局", ref config.PlayerEnabled);
+        changed |= ImGui.Checkbox("玩家暗牌局启用真人顶配对手卡池建模", ref config.PvpMetaOpponentPool);
         changed |= ImGui.Combo("我方颜色", ref config.OwnerOverride, "自动识别\0蓝方\0红方\0");
         ImGui.TextWrapped("你的 Downloads/engine 版本需勾选左右字段兼容。玩家对战会自动按剩余倒计时限制思考秒数（至少预留 4 秒落子余量）；我方颜色默认自动识别（原生手牌锁状态 + 跨服名称 + 手牌可见度）。");
         if (changed) { controller.Reset(); pi.SavePluginConfig(config); }
@@ -397,7 +398,7 @@ public sealed class Plugin : IDalamudPlugin
             var rt = d.RedTimerSeconds is { } rs ? $"{rs}s" : "-";
             ImGui.TextWrapped(
                 $"读取诊断：本机=\"{d.LocalName}\" | 蓝=\"{d.BlueName}\" (Atk=\"{d.AtkBlueName}\") | 红=\"{d.RedName}\" (Atk=\"{d.AtkRedName}\") | " +
-                $"解锁=蓝{d.BlueUnlockedCount}/红{d.RedUnlockedCount} 锁定方={Owner(d.LatchedSessionOwner)} | 计时=蓝{bt}/红{rt} | 横幅阻塞={(d.TurnBannerBlocking ? 1 : 0)} | TurnState={d.TurnState}");
+                $"解锁=蓝{d.BlueUnlockedCount}/红{d.RedUnlockedCount} 锁定方={Owner(d.LatchedSessionOwner)} 先手={Owner(d.FirstPlayer)} | 计时=蓝{bt}/红{rt} | 横幅阻塞={(d.TurnBannerBlocking ? 1 : 0)} | TurnState={d.TurnState}");
         }
         if (controller.LastRequest.Length > 0)
         {

@@ -13,6 +13,8 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
     private Snapshot? requested;
     private DateTime solveStartedAt;
     private long loggedSession = -1;
+    private string pvpPoolCacheKey = "";
+    private int[] pvpPoolCache = [];
     private string stableKey = "";
     private string attemptedKey = "";
     private DateTime stableSince;
@@ -111,13 +113,14 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
             }
             if (Move != null)
             {
-                if (AutoPlay && DateTime.UtcNow - stableSince >= TimeSpan.FromMilliseconds(350)) Play();
+                if (AutoPlay && DateTime.UtcNow - stableSince >= TimeSpan.FromMilliseconds(550)) Play();
                 return;
             }
             if (pending != null) { Status = "正在求解…"; return; }
-            if (attemptedKey == s.Key || DateTime.UtcNow - stableSince < TimeSpan.FromMilliseconds(250)) return;
+            if (attemptedKey == s.Key || DateTime.UtcNow - stableSince < TimeSpan.FromMilliseconds(400)) return;
             var effectiveThink = OwnerResolver.ComputeEffectiveThinkSeconds(config.ThinkSeconds, reader.ActiveTurnSecondsLeft, s.IsPlayerMatch);
-            var request = MoveRequest.From(s, config.LegacyWireSides, effectiveThink);
+            var pvpPool = ResolvePvpOpponentPool(s);
+            var request = MoveRequest.From(s, config.LegacyWireSides, effectiveThink, pvpPool);
             LastRequest = System.Text.Json.JsonSerializer.Serialize(request, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
             requested = s; attemptedKey = s.Key; solveStartedAt = DateTime.UtcNow;
             cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(request.MaxTime + 5));
@@ -125,8 +128,9 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
             Status = reader.ActiveTurnSecondsLeft is > 0 && effectiveThink < config.ThinkSeconds - 0.1
                 ? $"正在求解（按剩余 {reader.ActiveTurnSecondsLeft}s 限时 {effectiveThink:F1}s）…"
                 : "正在求解…";
-            log.Information("[Match] Solve started session={Session} placed={Placed} owner={Owner} maxTime={Max:F1}s (cfg={Cfg:F1}s clock={Clock}s)",
-                s.Session, s.Placed, s.MyOwner, request.MaxTime, config.ThinkSeconds, reader.ActiveTurnSecondsLeft ?? -1);
+            log.Information("[Match] Solve started session={Session} placed={Placed} owner={Owner} first={First} maxTime={Max:F1}s (cfg={Cfg:F1}s clock={Clock}s pvpPool={Pool})",
+                s.Session, s.Placed, s.MyOwner, reader.LastDiagnostics?.FirstPlayer ?? 0,
+                request.MaxTime, config.ThinkSeconds, reader.ActiveTurnSecondsLeft ?? -1, request.NpcIds.Length);
         }
         catch (Exception e)
         {
@@ -158,7 +162,7 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
 
             latch.Mark(s);
             waitingForPlacement = true; sentAt = DateTime.UtcNow; sentCount = s.Placed; sentSession = s.Session;
-            Status = outcome == PlayOutcome.Sent ? "已提交落子，等待棋盘确认" : "回调未确认，等待棋盘更新";
+            Status = "已提交落子，等待棋盘确认";
             log.Information("[Match] Play outcome={Outcome} session={Session} placed={Placed} hand={Hand} board={Board}",
                 outcome, s.Session, s.Placed, move.HandSlot, move.BoardSlot);
         }
@@ -176,6 +180,20 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
         Cancel(); Move = null; attemptedKey = stableKey = "";
         needsAcknowledgment = false; StoppedByError = false; waitingForPlacement = false; AutoPlay = false;
         latch.Reset(); Status = "准备重新分析";
+    }
+
+    private int[]? ResolvePvpOpponentPool(Snapshot s)
+    {
+        if (!s.IsPlayerMatch || !config.PvpMetaOpponentPool || !s.OppHand.Any(c => c.Present && !c.Known))
+            return null;
+        var tacticalRules = DeckRecommender.NormalizeTacticalRules(
+            s.Rules.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        var key = string.Join(',', tacticalRules);
+        if (key == pvpPoolCacheKey && pvpPoolCache.Length >= 5)
+            return pvpPoolCache;
+        pvpPoolCacheKey = key;
+        pvpPoolCache = DeckRecommender.BuildPvpOpponentPool(reader.Catalog.AllCards, tacticalRules);
+        return pvpPoolCache;
     }
 
     private void Cancel()

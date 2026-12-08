@@ -44,14 +44,17 @@ public sealed record MoveRequest(
     [property: JsonPropertyName("max_depth")] int MaxDepth = 10,
     [property: JsonPropertyName("solver")] string Solver = "minimax")
 {
-    public static MoveRequest From(Snapshot s, bool legacySides, double seconds)
+    public static MoveRequest From(Snapshot s, bool legacySides, double seconds, int[]? pvpOpponentPool = null)
     {
         WireCard Convert(Card c, int[]? pos = null) => new(c.U, legacySides ? c.L : c.R, c.D,
             legacySides ? c.R : c.L, c.Present && c.Usable, c.Present, c.Owner, pos);
+        var oppPool = !s.IsPlayerMatch
+            ? s.NpcIds
+            : (pvpOpponentPool is { Length: >= 5 } && s.OppHand.Any(c => c.Present && !c.Known) ? pvpOpponentPool : []);
         return new(s.Board.Select((c, i) => (c, i)).Where(x => x.c.Present)
             .Select(x => Convert(x.c, [x.i / 3, x.i % 3])).ToArray(),
             s.MyHand.Select(c => Convert(c)).ToArray(), s.OppHand.Select(c => Convert(c) with { CanUse = c.Present }).ToArray(),
-            s.MyOwner, s.CurrentPlayer, s.Rules, s.IsPlayerMatch ? [] : s.NpcIds, Math.Clamp(seconds, 0.5, 10));
+            s.MyOwner, s.CurrentPlayer, s.Rules, oppPool, Math.Clamp(seconds, 0.5, 10));
     }
 }
 

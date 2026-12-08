@@ -4,7 +4,7 @@ namespace SirenTriad.Core;
 
 public static class OwnerResolver
 {
-    private static readonly Regex ClockPattern = new(@"^\s*(?:(?<m>\d{1,2}):(?<s>\d{2})|(?<sec>\d{1,3}))\s*$", RegexOptions.Compiled);
+    private static readonly Regex ClockPattern = new(@"^\s*(?:(?<s>\d{1,3}):(?<c>\d{2})|(?<sec>\d{1,3}))\s*$", RegexOptions.Compiled);
 
     public static int Resolve(int ownerOverride, string localName, string blueName, string redName,
         bool isPlayerMatch, Card[] blue, Card[] red) =>
@@ -59,15 +59,34 @@ public static class OwnerResolver
         return 0;
     }
 
+    /// <summary>
+    /// Determines whose turn it is. Once the first card has been placed (placed > 0), turns in Triple Triad
+    /// strictly alternate from the first mover, so (firstPlayer, placed) is exact even when calling FireCallback
+    /// directly leaves client-side TurnState/DragDropFlag stale during the opponent's turn.
+    /// </summary>
     public static int ResolveCurrentTurn(
         bool blueTimer,
         bool redTimer,
         byte turnState,
         int unlockedHandOwner,
-        int resolvedOwner)
+        int resolvedOwner,
+        int placed = 0,
+        int blueInHand = 5,
+        int redInHand = 5,
+        int latchedFirstPlayer = 0)
     {
-        // Authoritative native signal FIRST: TurnState 1 (NormalMove) and 2 (MaskedMove) only occur
-        // on the local player's turn. Never let a stale or banked opponent clock override our own turn!
+        if (placed > 0)
+        {
+            var firstPlayer = latchedFirstPlayer is 1 or 2
+                ? latchedFirstPlayer
+                : (blueInHand != redInHand && blueInHand + redInHand + placed == 10
+                    ? (blueInHand < redInHand ? 1 : 2)
+                    : 0);
+            if (firstPlayer is 1 or 2)
+                return placed % 2 == 0 ? firstPlayer : (firstPlayer == 1 ? 2 : 1);
+        }
+
+        // On placed == 0 (or before first-mover parity is known), TurnState 1/2 is clean and authoritative.
         if (turnState is 1 or 2)
         {
             if (unlockedHandOwner is 1 or 2) return unlockedHandOwner;
@@ -77,24 +96,25 @@ public static class OwnerResolver
         return 0;
     }
 
+    /// <summary>
+    /// Parses FFXIV Triple Triad PvP clock text, which uses "SS:CC" (seconds:centiseconds, e.g. "94:58" = 94.58s).
+    /// Returns null for "00:00" or non-clock strings.
+    /// </summary>
     public static int? ParseTimerSeconds(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
         var m = ClockPattern.Match(text);
         if (!m.Success) return null;
-        int total;
         if (m.Groups["sec"].Success)
         {
-            total = int.Parse(m.Groups["sec"].Value);
+            var bare = int.Parse(m.Groups["sec"].Value);
+            return bare > 0 ? bare : null;
         }
-        else
-        {
-            var mins = int.Parse(m.Groups["m"].Value);
-            var secs = int.Parse(m.Groups["s"].Value);
-            if (secs >= 60) return null;
-            total = mins * 60 + secs;
-        }
-        return total > 0 ? total : null;
+
+        var secs = int.Parse(m.Groups["s"].Value);
+        var centis = int.Parse(m.Groups["c"].Value);
+        if (secs == 0 && centis == 0) return null;
+        return Math.Max(1, secs + (centis >= 50 ? 1 : 0));
     }
 
     public static double ComputeEffectiveThinkSeconds(double configuredSeconds, int? turnSecondsLeft, bool isPlayerMatch)
