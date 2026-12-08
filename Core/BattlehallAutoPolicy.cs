@@ -33,6 +33,42 @@ public readonly record struct BattlehallDecision(
     int DeckSlot,
     string Status);
 
+public readonly record struct BattlehallDeckRouting(
+    bool Enabled,
+    int DefaultSlot,
+    int ReverseSlot,
+    int ComboSlot,
+    int AscensionSlot,
+    int OrderChaosSlot);
+
+public static class BattlehallDeckSelector
+{
+    public static (int Slot, string Reason) SelectSlot(BattlehallDeckRouting routing, IReadOnlyList<string> detectedRules)
+    {
+        var def = Math.Clamp(routing.DefaultSlot, 0, 4);
+        if (!routing.Enabled || detectedRules.Count == 0)
+            return (def, "");
+
+        if (detectedRules.Contains("逆转") && routing.ReverseSlot is >= 0 and <= 4)
+            return (routing.ReverseSlot, "逆转");
+
+        var hasSame = detectedRules.Contains("同数");
+        var hasPlus = detectedRules.Contains("加算");
+        if ((hasSame || hasPlus) && routing.ComboSlot is >= 0 and <= 4)
+            return (routing.ComboSlot, hasSame && hasPlus ? "同数/加算" : hasSame ? "同数" : "加算");
+
+        if (detectedRules.Contains("同类强化") && routing.AscensionSlot is >= 0 and <= 4)
+            return (routing.AscensionSlot, "同类强化");
+
+        var hasOrder = detectedRules.Contains("秩序");
+        var hasChaos = detectedRules.Contains("混乱");
+        if ((hasOrder || hasChaos) && routing.OrderChaosSlot is >= 0 and <= 4)
+            return (routing.OrderChaosSlot, hasOrder && hasChaos ? "秩序/混乱" : hasOrder ? "秩序" : "混乱");
+
+        return (def, "");
+    }
+}
+
 public sealed class BattlehallAutoPolicy
 {
     public const uint BattlehallTerritoryId = 579;
@@ -82,7 +118,7 @@ public sealed class BattlehallAutoPolicy
         Status = reason;
     }
 
-    public BattlehallDecision Evaluate(BattlehallObservation obs, int deckSlot, int maxMatches)
+    public BattlehallDecision Evaluate(BattlehallObservation obs, int deckSlot, int maxMatches, string deckRuleReason = "")
     {
         var clampedDeck = Math.Clamp(deckSlot, 0, 4);
         var clampedMax = Math.Clamp(maxMatches, 0, 99);
@@ -197,12 +233,13 @@ public sealed class BattlehallAutoPolicy
 
         if (obs.SelDeckVisible)
         {
+            var reasonPrefix = string.IsNullOrEmpty(deckRuleReason) ? "" : $"规则命中「{deckRuleReason}」，";
             if (selDeckGate.Ready(obs.NowUtc, StandardSettle, RetryCooldown))
             {
-                Status = FormatProgress($"自动选择卡组 {clampedDeck + 1}…", clampedMax);
+                Status = FormatProgress($"{reasonPrefix}自动选择卡组 {clampedDeck + 1}…", clampedMax);
                 return new(BattlehallActionKind.SelectDeck, clampedDeck, Status);
             }
-            Status = FormatProgress($"准备选择卡组 {clampedDeck + 1}…", clampedMax);
+            Status = FormatProgress($"{reasonPrefix}准备选择卡组 {clampedDeck + 1}…", clampedMax);
             return new(BattlehallActionKind.None, clampedDeck, Status);
         }
 

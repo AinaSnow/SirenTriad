@@ -32,11 +32,25 @@ public sealed record DeckRecommendReport(
     string Source,
     string Note);
 
+public sealed record TournamentPreset(string Id, string ShortLabel, string Name, string[] Rules, string Note);
+
 public static class DeckRecommender
 {
     public static readonly string[] TacticalRules =
     [
         "同数", "加算", "逆转", "王牌杀手", "同类强化", "同类弱化", "秩序", "混乱",
+    ];
+
+    public static readonly TournamentPreset[] BiweeklyTournaments =
+    [
+        new("manderville", "曼德维尔(加算)", "曼德维尔锦标赛", ["加算"],
+            "固定规则：全明牌 + 加算（奖励：雷光）。生成后一键写入默认卡组槽即可整周挂机。"),
+        new("spinners", "命运神(通用)", "命运神大奖赛", [],
+            "固定规则：三明牌 + 交换（无数值变动规则，推荐通用强卡；奖励：塞西尔）。"),
+        new("durai", "奥兰(秩序+同数)", "奥兰纪念赛", ["秩序", "同数"],
+            "固定规则：秩序 + 同数（自动按秩序出牌顺序排布；奖励：弗利奥尼尔）。"),
+        new("rowena", "罗薇娜(双天选)", "罗薇娜杯（双天选）", [],
+            "双天选在选完卡组进入棋盘后才揭晓规则，因此建议默认槽放通用强卡（奖励：提达）。"),
     ];
 
     public static bool IsLegalPlayerDeck(IReadOnlyList<int> cardIds, IReadOnlyDictionary<int, CatalogCard> catalog)

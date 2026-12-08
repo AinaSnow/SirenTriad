@@ -1,15 +1,18 @@
+using Dalamud.Plugin.Services;
 using SirenTriad.Core;
 
 namespace SirenTriad.Runtime;
 
 // Only Tick/Play/Reset (the framework/UI thread) touch game state. HTTP tasks return data only.
-public sealed class MatchController(GameReader reader, Configuration config) : IDisposable
+public sealed class MatchController(GameReader reader, Configuration config, IPluginLog log) : IDisposable
 {
     private readonly SolverClient solver = new();
     private readonly PlacementLatch latch = new();
     private CancellationTokenSource? cancellation;
     private Task<MoveResponse>? pending;
     private Snapshot? requested;
+    private DateTime solveStartedAt;
+    private long loggedSession = -1;
     private string stableKey = "";
     private string attemptedKey = "";
     private DateTime stableSince;
@@ -46,14 +49,30 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
                 waitingForPlacement = false; needsAcknowledgment = false;
                 Status = reader.Status; return;
             }
+            if (s.Session != loggedSession && s.MyOwner is 1 or 2)
+            {
+                loggedSession = s.Session;
+                var d = reader.LastDiagnostics;
+                log.Information("[Match] New session={Session} pvp={Pvp} owner={Owner} opp={Opp} rules={Rules} blue={Blue} red={Red} unlocked={BU}/{RU}",
+                    s.Session, s.IsPlayerMatch, s.MyOwner, s.Opponent, s.Rules, d?.BlueName ?? "", d?.RedName ?? "",
+                    d?.BlueUnlockedCount ?? 0, d?.RedUnlockedCount ?? 0);
+            }
             if (waitingForPlacement)
             {
                 if (s.Session != sentSession || s.Placed > sentCount)
+                {
                     waitingForPlacement = false;
-                else if (DateTime.UtcNow - sentAt > TimeSpan.FromSeconds(5))
+                    log.Information("[Match] Placement confirmed session={Session} placed={Prev}->{Cur}", s.Session, sentCount, s.Placed);
+                }
+                else if (DateTime.UtcNow - sentAt > TimeSpan.FromSeconds(6))
                 {
                     AutoPlay = false; needsAcknowledgment = true; StoppedByError = true; waitingForPlacement = false;
-                    Status = "5 秒内未确认落子，自动出牌已停止；检查棋盘后点击重新分析";
+                    Status = "6 秒内未确认落子，自动出牌已停止；检查棋盘后点击重新分析";
+                    var d = reader.LastDiagnostics;
+                    log.Warning("[Match] Placement confirmation timeout (6s): session={Session} placed={Placed} owner={Owner} cur={Cur} phase={Phase} timer={BT}/{RT} unlocked={BU}/{RU}",
+                        s.Session, s.Placed, s.MyOwner, s.CurrentPlayer, s.Phase,
+                        d?.BlueTimerSeconds ?? -1, d?.RedTimerSeconds ?? -1,
+                        d?.BlueUnlockedCount ?? 0, d?.RedUnlockedCount ?? 0);
                 }
             }
             if (needsAcknowledgment) return;
@@ -72,34 +91,48 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
             if (pending is { IsCompleted: true })
             {
                 var finished = pending; pending = null;
+                var elapsedMs = (DateTime.UtcNow - solveStartedAt).TotalMilliseconds;
                 try
                 {
                     var response = finished.GetAwaiter().GetResult();
                     LastResponse = System.Text.Json.JsonSerializer.Serialize(response);
                     if (requested?.Key == s.Key) Move = MoveValidation.Validate(s, response);
                     Status = Move?.Description ?? "已丢弃过期建议";
+                    log.Information("[Match] Solved in {Ms:F0}ms -> {Move} (engine={Engine}, clockLeft={Clock}s)",
+                        elapsedMs, Status, response.Engine ?? "unknown", reader.ActiveTurnSecondsLeft ?? -1);
                 }
-                catch (Exception e) { AutoPlay = false; StoppedByError = true; Status = "求解失败，已停自动出牌：" + e.Message; }
+                catch (Exception e)
+                {
+                    AutoPlay = false; StoppedByError = true;
+                    Status = "求解失败，已停自动出牌：" + e.Message;
+                    log.Warning(e, "[Match] Solve failed after {Ms:F0}ms (clockLeft={Clock}s)", elapsedMs, reader.ActiveTurnSecondsLeft ?? -1);
+                }
                 finally { cancellation?.Dispose(); cancellation = null; requested = null; }
             }
             if (Move != null)
             {
-                if (AutoPlay && DateTime.UtcNow - stableSince >= TimeSpan.FromMilliseconds(600)) Play();
+                if (AutoPlay && DateTime.UtcNow - stableSince >= TimeSpan.FromMilliseconds(350)) Play();
                 return;
             }
             if (pending != null) { Status = "正在求解…"; return; }
-            if (attemptedKey == s.Key || DateTime.UtcNow - stableSince < TimeSpan.FromMilliseconds(400)) return;
-            var request = MoveRequest.From(s, config.LegacyWireSides, config.ThinkSeconds);
+            if (attemptedKey == s.Key || DateTime.UtcNow - stableSince < TimeSpan.FromMilliseconds(250)) return;
+            var effectiveThink = OwnerResolver.ComputeEffectiveThinkSeconds(config.ThinkSeconds, reader.ActiveTurnSecondsLeft, s.IsPlayerMatch);
+            var request = MoveRequest.From(s, config.LegacyWireSides, effectiveThink);
             LastRequest = System.Text.Json.JsonSerializer.Serialize(request, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-            requested = s; attemptedKey = s.Key;
-            cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(request.MaxTime + 8));
+            requested = s; attemptedKey = s.Key; solveStartedAt = DateTime.UtcNow;
+            cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(request.MaxTime + 5));
             pending = solver.Solve(config.ServiceUrl, request, cancellation.Token);
-            Status = "正在求解…";
+            Status = reader.ActiveTurnSecondsLeft is > 0 && effectiveThink < config.ThinkSeconds - 0.1
+                ? $"正在求解（按剩余 {reader.ActiveTurnSecondsLeft}s 限时 {effectiveThink:F1}s）…"
+                : "正在求解…";
+            log.Information("[Match] Solve started session={Session} placed={Placed} owner={Owner} maxTime={Max:F1}s (cfg={Cfg:F1}s clock={Clock}s)",
+                s.Session, s.Placed, s.MyOwner, request.MaxTime, config.ThinkSeconds, reader.ActiveTurnSecondsLeft ?? -1);
         }
         catch (Exception e)
         {
             Cancel(); Move = null; AutoPlay = false; StoppedByError = true;
             Status = "读取失败，已暂停：" + e.Message;
+            log.Error(e, "[Match] Tick failed");
         }
     }
 
@@ -108,11 +141,33 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
         if (Current is not { } s || Move is not { } move || latch.Blocked(s) || needsAcknowledgment
             || (s.IsPlayerMatch ? !config.PlayerEnabled : !config.NpcEnabled)) return;
         if (!MoveValidation.CanPlay(s, move)) { Move = null; return; }
-        // Latch before callback: even a false callback return is not permission to double-send.
-        latch.Mark(s);
-        waitingForPlacement = true; sentAt = DateTime.UtcNow; sentCount = s.Placed; sentSession = s.Session;
-        try { Status = reader.Play(s, move, config.OwnerOverride) ? "已提交落子，等待棋盘确认" : "回调未确认，等待棋盘更新"; }
-        catch (Exception e) { AutoPlay = false; StoppedByError = true; Status = "出牌失败：" + e.Message; }
+
+        try
+        {
+            var outcome = reader.Play(s, move, config.OwnerOverride);
+            if (outcome == PlayOutcome.RejectedBeforeSend)
+            {
+                // Callback was NOT sent (state changed or hand slot still locked); re-evaluate next tick without latching!
+                Move = null;
+                attemptedKey = "";
+                Status = "落子前局面变动或手牌未就绪，重新确认…";
+                log.Information("[Match] Play rejected before FireCallback (session={Session} placed={Placed} hand={Hand} board={Board}); will retry",
+                    s.Session, s.Placed, move.HandSlot, move.BoardSlot);
+                return;
+            }
+
+            latch.Mark(s);
+            waitingForPlacement = true; sentAt = DateTime.UtcNow; sentCount = s.Placed; sentSession = s.Session;
+            Status = outcome == PlayOutcome.Sent ? "已提交落子，等待棋盘确认" : "回调未确认，等待棋盘更新";
+            log.Information("[Match] Play outcome={Outcome} session={Session} placed={Placed} hand={Hand} board={Board}",
+                outcome, s.Session, s.Placed, move.HandSlot, move.BoardSlot);
+        }
+        catch (Exception e)
+        {
+            AutoPlay = false; StoppedByError = true;
+            Status = "出牌失败：" + e.Message;
+            log.Error(e, "[Match] Play threw exception");
+        }
         Move = null;
     }
 

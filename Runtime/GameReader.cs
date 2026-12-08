@@ -6,6 +6,13 @@ using SirenTriad.Core;
 
 namespace SirenTriad.Runtime;
 
+public enum PlayOutcome
+{
+    RejectedBeforeSend,
+    Sent,
+    CallbackFailed,
+}
+
 public sealed record ReadDiagnostics(
     string LocalName,
     string BlueName,
@@ -15,8 +22,9 @@ public sealed record ReadDiagnostics(
     int BlueUnlockedCount,
     int RedUnlockedCount,
     int LatchedSessionOwner,
-    bool BlueTimer,
-    bool RedTimer,
+    int? BlueTimerSeconds,
+    int? RedTimerSeconds,
+    bool TurnBannerBlocking,
     byte TurnState);
 
 public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCatalog catalog)
@@ -26,14 +34,17 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
     // Red:  sil=0 -> 180(JA)/181(CHS)/182(KO)/183(EN), sil=1 (standard PvP/Battlehall) -> 186(JA/CHS/KO)/187(EN)
     private static readonly uint[] BlueNameNodeIds = [139u, 144u, 138u, 140u, 141u, 145u];
     private static readonly uint[] RedNameNodeIds = [181u, 186u, 180u, 182u, 183u, 187u];
+    private static readonly TimeSpan BannerMaxBlock = TimeSpan.FromMilliseconds(2500);
 
     private nint lastAddress;
     private long session;
     private int lastCount;
     private string lastNames = "";
     private int sessionOwner;
+    private DateTime? bannerBlockedSince;
 
     public string Status { get; private set; } = "等待幻卡对局";
+    public int? ActiveTurnSecondsLeft { get; private set; }
     public ReadDiagnostics? LastDiagnostics { get; private set; }
 
     public Snapshot? Read(int ownerOverride)
@@ -45,6 +56,8 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             lastCount = 0;
             lastNames = "";
             sessionOwner = 0;
+            bannerBlockedSince = null;
+            ActiveTurnSecondsLeft = null;
             Status = "等待幻卡对局";
             return null;
         }
@@ -53,20 +66,31 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         var ruleNodes = Children((AtkResNode*)root[4]);
         if (ruleNodes.Length != 5) { Status = "规则区域结构变化，已暂停"; return null; }
         var rules = catalog.NormalizeRules(ruleNodes.Skip(1).Select(p => Text((AtkResNode*)p)));
-        var blue = new Card[5]; var red = new Card[5]; var board = new Card[9];
-        var blueUnlocked = 0; var redUnlocked = 0;
+
         var isLocalTurnPhase = addon->TurnState is TurnState.NormalMove or TurnState.MaskedMove;
-        for (var i = 0; i < 5; i++)
+        var blueUnlocked = 0; var redUnlocked = 0;
+        var blueUnlockFlags = new bool[5]; var redUnlockFlags = new bool[5];
+        if (isLocalTurnPhase)
         {
-            blue[i] = ReadCard(addon->BlueDeck[i], true);
-            red[i] = ReadCard(addon->RedDeck[i], true);
-            if (isLocalTurnPhase)
+            for (var i = 0; i < 5; i++)
             {
-                if (IsHandCardUnlocked(addon->BlueDeck[i])) blueUnlocked++;
-                if (IsHandCardUnlocked(addon->RedDeck[i])) redUnlocked++;
+                blueUnlockFlags[i] = IsHandCardUnlocked(addon->BlueDeck[i]);
+                redUnlockFlags[i] = IsHandCardUnlocked(addon->RedDeck[i]);
+                if (blueUnlockFlags[i]) blueUnlocked++;
+                if (redUnlockFlags[i]) redUnlocked++;
             }
         }
-        for (var i = 0; i < 9; i++) board[i] = ReadCard(addon->Board[i], false);
+        var unlockedHandOwner = (blueUnlocked > 0) != (redUnlocked > 0) ? (blueUnlocked > 0 ? 1 : 2) : 0;
+
+        var blue = new Card[5]; var red = new Card[5]; var board = new Card[9];
+        for (var i = 0; i < 5; i++)
+        {
+            // When FFXIV has natively unlocked one hand for NormalMove/MaskedMove, use DragDropFlag.Locked
+            // directly for that side's usability so Red-side/fade-in frames never stall as unusable.
+            blue[i] = ReadCard(addon->BlueDeck[i], true, unlockedHandOwner == 1 ? blueUnlockFlags[i] : null);
+            red[i] = ReadCard(addon->RedDeck[i], true, unlockedHandOwner == 2 ? redUnlockFlags[i] : null);
+        }
+        for (var i = 0; i < 9; i++) board[i] = ReadCard(addon->Board[i], false, null);
 
         var atkBlueName = ReadAtkString(addon, 1);
         var atkRedName = ReadAtkString(addon, 4);
@@ -86,10 +110,10 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         {
             session++;
             sessionOwner = 0;
+            bannerBlockedSince = null;
         }
         lastAddress = (nint)addon; lastCount = count; lastNames = names;
 
-        var unlockedHandOwner = (blueUnlocked > 0) != (redUnlocked > 0) ? (blueUnlocked > 0 ? 1 : 2) : 0;
         if (unlockedHandOwner is 1 or 2) sessionOwner = unlockedHandOwner;
 
         var playerMatch = npcIds.Length == 0;
@@ -97,19 +121,38 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         var owner = OwnerResolver.Resolve(ownerOverride, unlockedHandOwner, sessionOwner,
             local, blueName, redName, playerMatch, blue, red);
 
-        var blueTimer = TimerActive(addon->GetTextNodeById(128));
-        var redTimer = TimerActive(addon->GetTextNodeById(170));
+        var blueTimerSec = ReadTimerSeconds(addon->GetTextNodeById(128));
+        var redTimerSec = ReadTimerSeconds(addon->GetTextNodeById(170));
+        var blueTimer = blueTimerSec is > 0;
+        var redTimer = redTimerSec is > 0;
         var current = OwnerResolver.ResolveCurrentTurn(blueTimer, redTimer, (byte)addon->TurnState, unlockedHandOwner, owner);
+        ActiveTurnSecondsLeft = owner == 1 ? blueTimerSec : owner == 2 ? redTimerSec : null;
+
+        var hasBannerText = DescendantText(addon->RootNode, 0).Any(t =>
+            !string.Equals(t.Trim(), blueName, StringComparison.Ordinal)
+            && !string.Equals(t.Trim(), redName, StringComparison.Ordinal)
+            && IsTurnBanner(t));
+        var bannerBlocking = false;
+        if (hasBannerText)
+        {
+            bannerBlockedSince ??= DateTime.UtcNow;
+            // Never let a lingering or false-positive banner text deadlock a timed PvP turn forever.
+            bannerBlocking = DateTime.UtcNow - bannerBlockedSince.Value < BannerMaxBlock;
+        }
+        else
+        {
+            bannerBlockedSince = null;
+        }
 
         LastDiagnostics = new ReadDiagnostics(local, blueName, redName, atkBlueName, atkRedName,
-            blueUnlocked, redUnlocked, sessionOwner, blueTimer, redTimer, (byte)addon->TurnState);
+            blueUnlocked, redUnlocked, sessionOwner, blueTimerSec, redTimerSec, bannerBlocking, (byte)addon->TurnState);
 
         var problem = "";
         if (owner == 0) problem = "无法确认我方颜色；可在设置中指定蓝方或红方";
         else if (blue.Count(c => c.Present) + red.Count(c => c.Present) + count != 10) problem = "等待发牌／翻牌动画稳定";
         else if (board.Any(c => c.Present && (!c.Known || c.Owner is not (1 or 2)))) problem = "棋盘数据尚未完整";
         else if ((owner == 2 ? red : blue).Any(c => c.Present && !c.Known)) problem = "我方存在未识别手牌";
-        else if (DescendantText(addon->RootNode, 0).Any(IsTurnBanner)) problem = "等待回合提示动画结束";
+        else if (bannerBlocking) problem = "等待回合提示动画结束";
 
         var opponentName = owner == 2 && blueName.Length > 0 ? blueName : redName;
         var snapshot = new Snapshot(session, owner, current, (byte)addon->TurnState, playerMatch, rules,
@@ -118,17 +161,24 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         return snapshot;
     }
 
-    private Card ReadCard(AddonTripleTriad.TripleTriadCard native, bool hand)
+    private Card ReadCard(AddonTripleTriad.TripleTriadCard native, bool hand, bool? nativeUnlockedOverride)
     {
         if (!native.HasCard) return Card.Empty;
         var known = native.NumSideU != 0;
         var usable = !hand;
         if (hand && known)
         {
-            var a = ComponentChild(native.CardDropControl, 1, 3);
-            var b = a != null && (int)a->Type >= 1000 ? ComponentChild(((AtkComponentNode*)a)->Component, 0, 2) : null;
-            // Missing mask data must never be interpreted as an unlocked hand.
-            usable = b != null && b->MultiplyRed >= 100;
+            if (nativeUnlockedOverride.HasValue)
+            {
+                usable = nativeUnlockedOverride.Value;
+            }
+            else
+            {
+                var a = ComponentChild(native.CardDropControl, 1, 3);
+                var b = a != null && (int)a->Type >= 1000 ? ComponentChild(((AtkComponentNode*)a)->Component, 0, 2) : null;
+                // Missing mask data must never be interpreted as an unlocked hand.
+                usable = b != null && b->MultiplyRed >= 100;
+            }
         }
         var card = ClientCardDecoder.Decode(native.NumSideU, native.NumSideD, native.NumSideR,
             native.NumSideL, (int)native.CardOwner, true, usable, (int)native.CardType, native.CardRarity);
@@ -139,16 +189,23 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         native.HasCard && native.CardDropControl != null
         && (((AtkComponentDragDrop*)native.CardDropControl)->Flags & DragDropFlag.Locked) == 0;
 
-    public bool Play(Snapshot expected, Suggestion move, int ownerOverride)
+    public PlayOutcome Play(Snapshot expected, Suggestion move, int ownerOverride)
     {
         var current = Read(ownerOverride);
-        if (current == null || !MoveValidation.CanPlay(current, move) || current.Key != expected.Key) return false;
+        if (current == null || !MoveValidation.CanPlay(current, move) || current.Key != expected.Key)
+            return PlayOutcome.RejectedBeforeSend;
         var addon = (AddonTripleTriad*)gui.GetAddonByName("TripleTriad").Address;
-        if (addon == null) return false;
+        if (addon == null || !addon->IsVisible || !addon->IsReady)
+            return PlayOutcome.RejectedBeforeSend;
+
+        var handSlotCard = current.MyOwner == 2 ? addon->RedDeck[move.HandSlot] : addon->BlueDeck[move.HandSlot];
+        if (!IsHandCardUnlocked(handSlotCard))
+            return PlayOutcome.RejectedBeforeSend;
+
         var values = stackalloc AtkValue[2];
         values[0] = new AtkValue { Type = AtkValueType.Int, Int = 14 };
         values[1] = new AtkValue { Type = AtkValueType.UInt, UInt = (uint)(move.BoardSlot | (move.HandSlot << 16)) };
-        return addon->FireCallback(2, values, true);
+        return addon->FireCallback(2, values, false) ? PlayOutcome.Sent : PlayOutcome.CallbackFailed;
     }
 
     private static string ReadAtkString(AddonTripleTriad* addon, int index)
@@ -188,11 +245,10 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
     }
     private static string Text(AtkResNode* node) => node != null && node->Type == NodeType.Text
         ? Marshal.PtrToStringUTF8((nint)((AtkTextNode*)node)->NodeText.StringPtr.Value) ?? "" : "";
-    private static bool TimerActive(AtkTextNode* node)
+    private static int? ReadTimerSeconds(AtkTextNode* node)
     {
-        if (node == null || !VisibleInHierarchy((AtkResNode*)node)) return false;
-        var text = Text((AtkResNode*)node);
-        return System.Text.RegularExpressions.Regex.IsMatch(text, @"^\s*\d{1,2}:\d{2}\s*$") && text.Trim() != "00:00";
+        if (node == null || !VisibleInHierarchy((AtkResNode*)node)) return null;
+        return OwnerResolver.ParseTimerSeconds(Text((AtkResNode*)node));
     }
     private static bool VisibleInHierarchy(AtkResNode* node)
     {

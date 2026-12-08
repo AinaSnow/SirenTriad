@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using SirenTriad.Core;
@@ -7,19 +8,25 @@ namespace SirenTriad.Runtime;
 public sealed unsafe class BattlehallController(
     IGameGui gui,
     IClientState clientState,
+    GameCatalog catalog,
     MatchController matchController,
     Configuration config,
     IPluginLog log)
 {
     private readonly BattlehallAutoPolicy policy = new();
+    private string[] detectedMatchRules = [];
 
     public bool Enabled => policy.Enabled;
     public int MatchesCompleted => policy.MatchesCompleted;
     public string Status => policy.Status;
+    public string DetectedMatchRulesText => detectedMatchRules.Length == 0 ? "" : string.Join("、", detectedMatchRules);
 
     public void SetEnabled(bool enabled)
     {
         policy.SetEnabled(enabled);
+        detectedMatchRules = [];
+        log.Information("[Battlehall] SetEnabled({Enabled}) deck={Deck} max={Max} autoDeckByRule={ByRule}",
+            enabled, config.BattlehallDeckSlot + 1, config.BattlehallMaxMatches, config.BattlehallAutoDeckByRule);
         if (enabled && !matchController.NeedsAck)
             matchController.SetAutoPlay(true);
     }
@@ -29,6 +36,27 @@ public sealed unsafe class BattlehallController(
         if (!policy.Enabled) return;
 
         var lovmConfirm = GetReadyAddon("LovmConfirm");
+        var ruleAnnounce = GetVisibleAddon("TripleTriadRuleAnnounce");
+        var requestAddon = GetReadyAddon("TripleTriadRequest");
+        var resultAddon = GetReadyAddon("TripleTriadResult");
+
+        // Clear cached rolled rules only when a new match confirm pops or after a match finishes,
+        // so rules captured on TripleTriadRequest survive the brief gap before TripleTriadSelDeck opens.
+        if (lovmConfirm != null || resultAddon != null)
+            detectedMatchRules = [];
+
+        // Capture live match rules before TripleTriadSelDeck opens (works for Standard Room Matching & Fixed-Rule Tournaments).
+        if (requestAddon != null)
+        {
+            var rules = ReadCanonicalRulesFromAddon(requestAddon);
+            if (rules.Length > 0) detectedMatchRules = rules;
+        }
+        else if (ruleAnnounce != null)
+        {
+            var rules = ReadCanonicalRulesFromAddon(ruleAnnounce);
+            if (rules.Length > 0) detectedMatchRules = rules;
+        }
+
         var obs = new BattlehallObservation(
             NowUtc: DateTime.UtcNow,
             TerritoryId: clientState.TerritoryType,
@@ -41,15 +69,25 @@ public sealed unsafe class BattlehallController(
             LovmConfirmMode: ReadConfirmMode(lovmConfirm),
             LovmReadyVisible: IsVisible("LovmReady"),
             RuleSettingVisible: GetReadyAddon("TripleTriadRuleSetting") != null,
-            RuleAnnounceVisible: IsVisible("TripleTriadRuleAnnounce"),
-            RequestVisible: GetReadyAddon("TripleTriadRequest") != null,
+            RuleAnnounceVisible: ruleAnnounce != null,
+            RequestVisible: requestAddon != null,
             SelDeckVisible: GetReadyAddon("TripleTriadSelDeck") != null,
-            ResultVisible: GetReadyAddon("TripleTriadResult") != null);
+            ResultVisible: resultAddon != null);
 
-        var decision = policy.Evaluate(obs, config.BattlehallDeckSlot, config.BattlehallMaxMatches);
+        var routing = new BattlehallDeckRouting(
+            config.BattlehallAutoDeckByRule,
+            config.BattlehallDeckSlot,
+            config.BattlehallReverseDeckSlot,
+            config.BattlehallComboDeckSlot,
+            config.BattlehallAscensionDeckSlot,
+            config.BattlehallOrderChaosDeckSlot);
+        var (chosenSlot, ruleReason) = BattlehallDeckSelector.SelectSlot(routing, detectedMatchRules);
+
+        var decision = policy.Evaluate(obs, chosenSlot, config.BattlehallMaxMatches, ruleReason);
         if (!policy.Enabled)
         {
             matchController.SetAutoPlay(false);
+            log.Information("[Battlehall] Stopped: {Status}", policy.Status);
             return;
         }
 
@@ -57,6 +95,8 @@ public sealed unsafe class BattlehallController(
 
         try
         {
+            log.Information("[Battlehall] Execute {Action} deck={Deck} rules=[{Rules}] completed={Completed}",
+                decision.Action, decision.DeckSlot + 1, DetectedMatchRulesText, policy.MatchesCompleted);
             Execute(decision);
         }
         catch (Exception ex)
@@ -119,17 +159,55 @@ public sealed unsafe class BattlehallController(
         }
     }
 
+    private string[] ReadCanonicalRulesFromAddon(AtkUnitBase* addon)
+    {
+        if (addon == null || addon->RootNode == null) return [];
+        var texts = new List<string>(16);
+        var visited = 0;
+        CollectVisibleTextNodes(addon->RootNode, texts, 0, ref visited);
+        return catalog.ExtractCanonicalRules(texts);
+    }
+
+    private static void CollectVisibleTextNodes(AtkResNode* node, List<string> output, int depth, ref int visited)
+    {
+        if (node == null || depth > 6 || visited > 256) return;
+        for (var cur = node; cur != null && visited <= 256; cur = cur->PrevSiblingNode)
+        {
+            visited++;
+            if (!cur->IsVisible()) continue;
+            if (cur->Type == NodeType.Text)
+            {
+                var ptr = ((AtkTextNode*)cur)->NodeText.StringPtr.Value;
+                if (ptr != null)
+                {
+                    var text = Marshal.PtrToStringUTF8((nint)ptr)?.Trim();
+                    if (!string.IsNullOrEmpty(text)) output.Add(text);
+                }
+            }
+            else if ((int)cur->Type >= 1000)
+            {
+                var comp = ((AtkComponentNode*)cur)->Component;
+                if (comp != null && comp->UldManager.RootNode != null)
+                    CollectVisibleTextNodes(comp->UldManager.RootNode, output, depth + 1, ref visited);
+            }
+            if (cur->ChildNode != null)
+                CollectVisibleTextNodes(cur->ChildNode, output, depth + 1, ref visited);
+        }
+    }
+
     private AtkUnitBase* GetReadyAddon(string name)
     {
         var addon = (AtkUnitBase*)gui.GetAddonByName(name).Address;
         return addon != null && addon->IsVisible && addon->IsReady ? addon : null;
     }
 
-    private bool IsVisible(string name)
+    private AtkUnitBase* GetVisibleAddon(string name)
     {
         var addon = (AtkUnitBase*)gui.GetAddonByName(name).Address;
-        return addon != null && addon->IsVisible;
+        return addon != null && addon->IsVisible ? addon : null;
     }
+
+    private bool IsVisible(string name) => GetVisibleAddon(name) != null;
 
     private static int ReadConfirmMode(AtkUnitBase* addon)
     {

@@ -1,7 +1,11 @@
+using System.Text.RegularExpressions;
+
 namespace SirenTriad.Core;
 
 public static class OwnerResolver
 {
+    private static readonly Regex ClockPattern = new(@"^\s*(?:(?<m>\d{1,2}):(?<s>\d{2})|(?<sec>\d{1,3}))\s*$", RegexOptions.Compiled);
+
     public static int Resolve(int ownerOverride, string localName, string blueName, string redName,
         bool isPlayerMatch, Card[] blue, Card[] red) =>
         Resolve(ownerOverride, 0, 0, localName, blueName, redName, isPlayerMatch, blue, red);
@@ -62,15 +66,48 @@ public static class OwnerResolver
         int unlockedHandOwner,
         int resolvedOwner)
     {
-        if (blueTimer != redTimer) return blueTimer ? 1 : 2;
-        // TurnState 1 (NormalMove) and 2 (MaskedMove) only occur on the local player's turn
-        // for both NPC and PvP matches (whether local player is Blue or Red).
+        // Authoritative native signal FIRST: TurnState 1 (NormalMove) and 2 (MaskedMove) only occur
+        // on the local player's turn. Never let a stale or banked opponent clock override our own turn!
         if (turnState is 1 or 2)
         {
             if (unlockedHandOwner is 1 or 2) return unlockedHandOwner;
             if (resolvedOwner is 1 or 2) return resolvedOwner;
         }
+        if (blueTimer != redTimer) return blueTimer ? 1 : 2;
         return 0;
+    }
+
+    public static int? ParseTimerSeconds(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var m = ClockPattern.Match(text);
+        if (!m.Success) return null;
+        int total;
+        if (m.Groups["sec"].Success)
+        {
+            total = int.Parse(m.Groups["sec"].Value);
+        }
+        else
+        {
+            var mins = int.Parse(m.Groups["m"].Value);
+            var secs = int.Parse(m.Groups["s"].Value);
+            if (secs >= 60) return null;
+            total = mins * 60 + secs;
+        }
+        return total > 0 ? total : null;
+    }
+
+    public static double ComputeEffectiveThinkSeconds(double configuredSeconds, int? turnSecondsLeft, bool isPlayerMatch)
+    {
+        var budget = Math.Clamp(configuredSeconds, 0.5, 10.0);
+        if (turnSecondsLeft is > 0)
+        {
+            // Keep at least 4.0s headroom for engine round-trip, placement callback, and server confirmation.
+            var safeMax = Math.Max(0.5, turnSecondsLeft.Value - 4.0);
+            return Math.Min(budget, safeMax);
+        }
+        // In PvP without a readable clock, cap at 5.0s so we stay safely inside a 15s turn timer.
+        return isPlayerMatch ? Math.Min(budget, 5.0) : budget;
     }
 
     private static string TrimName(string value)

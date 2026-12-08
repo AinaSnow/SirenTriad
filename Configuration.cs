@@ -15,4 +15,9 @@ public sealed class Configuration : IPluginConfiguration
     public int OwnerOverride;
     public int BattlehallDeckSlot;
     public int BattlehallMaxMatches;
+    public bool BattlehallAutoDeckByRule;
+    public int BattlehallReverseDeckSlot = -1;
+    public int BattlehallComboDeckSlot = -1;
+    public int BattlehallAscensionDeckSlot = -1;
+    public int BattlehallOrderChaosDeckSlot = -1;
 }

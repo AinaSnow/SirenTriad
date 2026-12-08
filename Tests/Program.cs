@@ -115,6 +115,36 @@ Check(OwnerResolver.ResolveCurrentTurn(false, false, 2, 2, 2) == 2,
     "TurnState MaskedMove resolves Red player turn in PvP Order/Chaos");
 Check(OwnerResolver.ResolveCurrentTurn(false, false, 0, 0, 2) == 0,
     "TurnState 0 with no active timer stays waiting for opponent");
+Check(OwnerResolver.ResolveCurrentTurn(true, false, 1, 2, 2) == 2,
+    "native TurnState + unlocked Red hand is never overridden by stale/banked Blue timer");
+Check(OwnerResolver.ResolveCurrentTurn(false, true, 2, 1, 1) == 1,
+    "native MaskedMove + unlocked Blue hand is never overridden by stale/banked Red timer");
+Check(OwnerResolver.ParseTimerSeconds("00:15") == 15 && OwnerResolver.ParseTimerSeconds("1:05") == 65
+    && OwnerResolver.ParseTimerSeconds("00:00") == null && OwnerResolver.ParseTimerSeconds("--:--") == null,
+    "PvP clock parser extracts positive seconds and ignores 00:00 or placeholder text");
+Check(Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 12, true) - 8.0) < 0.01
+    && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 4, true) - 0.5) < 0.01
+    && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, null, true) - 5.0) < 0.01
+    && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, null, false) - 10.0) < 0.01,
+    "think budget dynamically caps PvP solve time with 4s safety margin while keeping NPC full budget");
+
+// Biweekly tournament presets & rule-based Battlehall deck routing checks
+Check(DeckRecommender.BiweeklyTournaments.Length == 4
+    && DeckRecommender.BiweeklyTournaments.Any(t => t.Id == "durai" && t.Rules.Contains("秩序") && t.Rules.Contains("同数")),
+    "four biweekly tournament presets include Durai Order+Same");
+var routing = new BattlehallDeckRouting(Enabled: true, DefaultSlot: 0, ReverseSlot: 1, ComboSlot: 2, AscensionSlot: 3, OrderChaosSlot: 4);
+Check(BattlehallDeckSelector.SelectSlot(routing, ["逆转", "加算"]).Slot == 1,
+    "Reverse rule takes highest priority in Battlehall deck routing");
+Check(BattlehallDeckSelector.SelectSlot(routing, ["全明牌", "加算"]).Slot == 2,
+    "Plus/Same routes to combo deck slot");
+Check(BattlehallDeckSelector.SelectSlot(routing, ["同类强化"]).Slot == 3,
+    "Ascension routes to ascension deck slot");
+Check(BattlehallDeckSelector.SelectSlot(routing, ["秩序"]).Slot == 4,
+    "Order/Chaos routes to order/chaos deck slot");
+Check(BattlehallDeckSelector.SelectSlot(routing, ["天选"]).Slot == 0,
+    "Roulette / unmatched rules fall back to default deck slot");
+Check(BattlehallDeckSelector.SelectSlot(routing with { Enabled = false }, ["逆转"]).Slot == 0,
+    "disabled rule routing always uses default deck slot");
 
 // Deck recommender checks (legality, PvP opponent pool, Reverse/Ascension/FallenAce, fallback)
 CatalogCard MakeCard(int id, int u, int r, int d, int l, int rarity, int type = 0) =>

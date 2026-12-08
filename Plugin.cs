@@ -33,6 +33,9 @@ public sealed class Plugin : IDalamudPlugin
     private bool overwriteDeckName;
     private string customDeckName = "Siren推荐";
     private string deckWriteStatus = "";
+    private string presetNote = "";
+
+    private static readonly string OptionalDeckSlotItems = "跟随默认\0卡组 1\0卡组 2\0卡组 3\0卡组 4\0卡组 5\0";
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IFramework framework,
         IGameGui gui, IClientState clientState, IDataManager data, IObjectTable objects, IPluginLog log)
@@ -42,11 +45,15 @@ public sealed class Plugin : IDalamudPlugin
         config.ThinkSeconds = Math.Clamp(config.ThinkSeconds, 0.5f, 10);
         config.BattlehallDeckSlot = Math.Clamp(config.BattlehallDeckSlot, 0, 4);
         config.BattlehallMaxMatches = Math.Clamp(config.BattlehallMaxMatches, 0, 99);
+        config.BattlehallReverseDeckSlot = Math.Clamp(config.BattlehallReverseDeckSlot, -1, 4);
+        config.BattlehallComboDeckSlot = Math.Clamp(config.BattlehallComboDeckSlot, -1, 4);
+        config.BattlehallAscensionDeckSlot = Math.Clamp(config.BattlehallAscensionDeckSlot, -1, 4);
+        config.BattlehallOrderChaosDeckSlot = Math.Clamp(config.BattlehallOrderChaosDeckSlot, -1, 4);
         targetDeckSlot = config.BattlehallDeckSlot;
 
         catalog = new(data);
-        controller = new(new GameReader(gui, objects, catalog), config);
-        battlehall = new(gui, clientState, controller, config, log);
+        controller = new(new GameReader(gui, objects, catalog), config, log);
+        battlehall = new(gui, clientState, catalog, controller, config, log);
         deckService = new(gui, clientState, objects, catalog, log);
         ipc = new(pi, controller, config);
 
@@ -151,8 +158,21 @@ public sealed class Plugin : IDalamudPlugin
         }
         ImGui.SameLine();
         ImGui.TextDisabled("(0=无限)");
+        bhChanged |= ImGui.Checkbox("按本局规则自动切换卡组槽（通常对战／固定规则大赛）", ref config.BattlehallAutoDeckByRule);
+        if (config.BattlehallAutoDeckByRule)
+        {
+            bhChanged |= DrawOptionalDeckCombo("逆转槽", ref config.BattlehallReverseDeckSlot);
+            ImGui.SameLine();
+            bhChanged |= DrawOptionalDeckCombo("同数/加算槽", ref config.BattlehallComboDeckSlot);
+            bhChanged |= DrawOptionalDeckCombo("同类强化槽", ref config.BattlehallAscensionDeckSlot);
+            ImGui.SameLine();
+            bhChanged |= DrawOptionalDeckCombo("秩序/混乱槽", ref config.BattlehallOrderChaosDeckSlot);
+            ImGui.TextWrapped("注：通常对战和固定规则大赛可在选卡前读到规则自动换槽；罗薇娜杯双天选需进棋盘才揭晓，会使用默认卡组。");
+        }
         if (bhChanged) pi.SavePluginConfig(config);
         ImGui.TextWrapped("对局室自动：" + battlehall.Status);
+        if (battlehall.DetectedMatchRulesText.Length > 0)
+            ImGui.TextWrapped("本局已识别规则：" + battlehall.DetectedMatchRulesText);
         if (battlehall.Enabled && !config.PlayerEnabled)
             ImGui.TextColored(new Vector4(1, 0.78f, 0.25f, 1), "提示：请在「设置与诊断」中开启「玩家／未知对手对局」，否则玩家对局不会自动出牌。");
         ImGui.TextWrapped("在幻卡对局室内点一次「参加登录」开始排队；排到后将自动接战、确认规则、选卡组、出牌并继续排队，达到目标局数后自动取消参加登录并停止。");
@@ -223,6 +243,25 @@ public sealed class Plugin : IDalamudPlugin
                 }
                 ImGui.EndCombo();
             }
+        }
+
+        if (deckMode == 0)
+        {
+            ImGui.Text("双周幻卡大赛快捷预设：");
+            for (var i = 0; i < DeckRecommender.BiweeklyTournaments.Length; i++)
+            {
+                var preset = DeckRecommender.BiweeklyTournaments[i];
+                if (i > 0) ImGui.SameLine();
+                if (ImGui.Button(preset.ShortLabel + "###preset_" + preset.Id))
+                {
+                    selectedRules.Clear();
+                    foreach (var r in preset.Rules) selectedRules.Add(r);
+                    presetNote = $"{preset.Name}：{preset.Note}";
+                    deckWriteStatus = "";
+                }
+            }
+            if (presetNote.Length > 0)
+                ImGui.TextWrapped(presetNote);
         }
 
         ImGui.Separator();
@@ -346,7 +385,7 @@ public sealed class Plugin : IDalamudPlugin
         changed |= ImGui.Checkbox("NPC 对局", ref config.NpcEnabled);
         changed |= ImGui.Checkbox("玩家／未知对手对局", ref config.PlayerEnabled);
         changed |= ImGui.Combo("我方颜色", ref config.OwnerOverride, "自动识别\0蓝方\0红方\0");
-        ImGui.TextWrapped("你的 Downloads/engine 版本需勾选左右字段兼容。我方颜色默认自动识别（原生手牌锁状态 + 跨服名称 + 手牌可见度），仅在异常时手动覆盖。");
+        ImGui.TextWrapped("你的 Downloads/engine 版本需勾选左右字段兼容。玩家对战会自动按剩余倒计时限制思考秒数（至少预留 4 秒落子余量）；我方颜色默认自动识别（原生手牌锁状态 + 跨服名称 + 手牌可见度）。");
         if (changed) { controller.Reset(); pi.SavePluginConfig(config); }
 
         ImGui.Separator();
@@ -354,9 +393,11 @@ public sealed class Plugin : IDalamudPlugin
         if (exportStatus.Length > 0) ImGui.TextWrapped(exportStatus);
         if (controller.LastDiagnostics is { } d)
         {
+            var bt = d.BlueTimerSeconds is { } bs ? $"{bs}s" : "-";
+            var rt = d.RedTimerSeconds is { } rs ? $"{rs}s" : "-";
             ImGui.TextWrapped(
                 $"读取诊断：本机=\"{d.LocalName}\" | 蓝=\"{d.BlueName}\" (Atk=\"{d.AtkBlueName}\") | 红=\"{d.RedName}\" (Atk=\"{d.AtkRedName}\") | " +
-                $"解锁=蓝{d.BlueUnlockedCount}/红{d.RedUnlockedCount} 锁定方={Owner(d.LatchedSessionOwner)} | 计时=蓝{(d.BlueTimer ? 1 : 0)}/红{(d.RedTimer ? 1 : 0)} | TurnState={d.TurnState}");
+                $"解锁=蓝{d.BlueUnlockedCount}/红{d.RedUnlockedCount} 锁定方={Owner(d.LatchedSessionOwner)} | 计时=蓝{bt}/红{rt} | 横幅阻塞={(d.TurnBannerBlocking ? 1 : 0)} | TurnState={d.TurnState}");
         }
         if (controller.LastRequest.Length > 0)
         {
@@ -376,6 +417,15 @@ public sealed class Plugin : IDalamudPlugin
         selectedRules.Clear();
         foreach (var r in DeckRecommender.NormalizeTacticalRules(npc.FixedRules))
             selectedRules.Add(r);
+    }
+
+    private static bool DrawOptionalDeckCombo(string label, ref int storedSlot)
+    {
+        var uiIndex = Math.Clamp(storedSlot, -1, 4) + 1;
+        ImGui.SetNextItemWidth(105);
+        if (!ImGui.Combo(label, ref uiIndex, OptionalDeckSlotItems)) return false;
+        storedSlot = uiIndex - 1;
+        return true;
     }
 
     private static string Owner(int owner) => owner == 1 ? "蓝" : owner == 2 ? "红" : "未知";
