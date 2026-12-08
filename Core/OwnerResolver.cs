@@ -3,9 +3,26 @@ namespace SirenTriad.Core;
 public static class OwnerResolver
 {
     public static int Resolve(int ownerOverride, string localName, string blueName, string redName,
-        bool isPlayerMatch, Card[] blue, Card[] red)
+        bool isPlayerMatch, Card[] blue, Card[] red) =>
+        Resolve(ownerOverride, 0, 0, localName, blueName, redName, isPlayerMatch, blue, red);
+
+    public static int Resolve(
+        int ownerOverride,
+        int unlockedHandOwner,
+        int latchedSessionOwner,
+        string localName,
+        string blueName,
+        string redName,
+        bool isPlayerMatch,
+        Card[] blue,
+        Card[] red)
     {
         if (ownerOverride is 1 or 2) return ownerOverride;
+
+        // Authoritative native signal: during NormalMove / MaskedMove, FFXIV clears
+        // DragDropFlag.Locked exclusively on the local player's playable hand.
+        if (unlockedHandOwner is 1 or 2) return unlockedHandOwner;
+        if (latchedSessionOwner is 1 or 2) return latchedSessionOwner;
 
         var local = TrimName(localName);
         var blueTrim = TrimName(blueName);
@@ -35,6 +52,24 @@ public static class OwnerResolver
             if (blueAllKnown != redAllKnown) return blueAllKnown ? 1 : 2;
         }
 
+        return 0;
+    }
+
+    public static int ResolveCurrentTurn(
+        bool blueTimer,
+        bool redTimer,
+        byte turnState,
+        int unlockedHandOwner,
+        int resolvedOwner)
+    {
+        if (blueTimer != redTimer) return blueTimer ? 1 : 2;
+        // TurnState 1 (NormalMove) and 2 (MaskedMove) only occur on the local player's turn
+        // for both NPC and PvP matches (whether local player is Blue or Red).
+        if (turnState is 1 or 2)
+        {
+            if (unlockedHandOwner is 1 or 2) return unlockedHandOwner;
+            if (resolvedOwner is 1 or 2) return resolvedOwner;
+        }
         return 0;
     }
 

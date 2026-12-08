@@ -105,6 +105,57 @@ Check(OwnerResolver.Resolve(0, "UnknownLocal", "PlayerA", "PlayerB", true, known
     "All-Open unmatched names do not guess owner");
 Check(OwnerResolver.Resolve(2, "Aina Snow", "Aina Snow", "Other", true, knownBlue, hiddenRed) == 2,
     "explicit owner override takes precedence");
+Check(OwnerResolver.Resolve(0, 2, 0, "UnmatchedLocal", "OtherA", "OtherB", true, knownBlue, knownRed) == 2,
+    "native DragDrop unlocked-hand signal identifies Red owner even in All-Open PvP with unmatched names");
+Check(OwnerResolver.Resolve(0, 0, 2, "UnmatchedLocal", "OtherA", "OtherB", true, knownBlue, knownRed) == 2,
+    "latched session owner preserves Red side during opponent turn");
+Check(OwnerResolver.ResolveCurrentTurn(false, false, 1, 2, 2) == 2,
+    "TurnState WaitingForPlayerMove resolves Red player turn even without visible timers");
+Check(OwnerResolver.ResolveCurrentTurn(false, false, 2, 2, 2) == 2,
+    "TurnState MaskedMove resolves Red player turn in PvP Order/Chaos");
+Check(OwnerResolver.ResolveCurrentTurn(false, false, 0, 0, 2) == 0,
+    "TurnState 0 with no active timer stays waiting for opponent");
+
+// Deck recommender checks (legality, PvP opponent pool, Reverse/Ascension/FallenAce, fallback)
+CatalogCard MakeCard(int id, int u, int r, int d, int l, int rarity, int type = 0) =>
+    new(id, $"Card{id}", u, r, d, l, type, type == 1 ? "蛮神" : "", rarity);
+var samplePool = new CatalogCard[]
+{
+    MakeCard(1, 10, 9, 5, 3, 5, 1),   // strong ★5
+    MakeCard(2, 9, 10, 4, 4, 5, 0),   // second ★5
+    MakeCard(3, 9, 8, 6, 4, 4, 1),    // strong ★4
+    MakeCard(4, 8, 9, 5, 5, 4, 0),    // second ★4
+    MakeCard(5, 8, 8, 4, 4, 3, 1),    // strong ★3 corner
+    MakeCard(6, 4, 8, 8, 4, 3, 1),    // strong ★3 corner (type 1)
+    MakeCard(7, 4, 4, 8, 8, 3, 1),    // strong ★3 corner (type 1)
+    MakeCard(8, 8, 4, 4, 8, 3, 0),    // strong ★3 corner
+    MakeCard(9, 7, 7, 7, 6, 3, 0),    // balanced ★3 (Chaos)
+    MakeCard(10, 9, 9, 2, 2, 4, 0),   // 9-heavy ★4 (Fallen Ace)
+    MakeCard(11, 1, 2, 1, 2, 1, 0),   // ultra-low ★1 (Reverse)
+    MakeCard(12, 2, 1, 2, 1, 1, 0),   // ultra-low ★1 (Reverse)
+    MakeCard(13, 1, 1, 3, 2, 1, 0),   // ultra-low ★1 (Reverse)
+    MakeCard(14, 2, 2, 1, 3, 1, 0),   // ultra-low ★1 (Reverse)
+    MakeCard(15, 3, 1, 2, 2, 1, 0),   // ultra-low ★1 (Reverse)
+    MakeCard(16, 2, 3, 2, 1, 2, 0),   // ultra-low ★2 (Reverse)
+};
+var sampleMap = samplePool.ToDictionary(c => c.Id);
+Check(DeckRecommender.IsLegalPlayerDeck([1, 3, 5, 6, 7], sampleMap), "1x★5 + 1x★4 + 3x★3 deck is legal");
+Check(!DeckRecommender.IsLegalPlayerDeck([1, 2, 5, 6, 7], sampleMap), "2x★5 deck is rejected as illegal");
+Check(!DeckRecommender.IsLegalPlayerDeck([1, 3, 4, 5, 6], sampleMap), "1x★5 + 2x★4 (>2 ★4+) deck is rejected as illegal");
+Check(!DeckRecommender.IsLegalPlayerDeck([1, 3, 5, 5, 6], sampleMap), "duplicate card ID is rejected");
+
+var pvpPool = DeckRecommender.BuildPvpOpponentPool(samplePool, []);
+Check(pvpPool.Length >= 5 && pvpPool.Count(id => sampleMap[id].Rarity >= 5) <= 2,
+    "PvP opponent pool respects realistic star distribution");
+var stdRecs = DeckRecommender.RecommendLocal(samplePool, samplePool, [], topN: 3);
+Check(stdRecs.Length == 3 && stdRecs.All(d => DeckRecommender.IsLegalPlayerDeck(d.CardIds.Select(x => (int)x).ToArray(), sampleMap)),
+    "local standard recommendation returns 3 distinct legal decks");
+var revRecs = DeckRecommender.RecommendLocal(samplePool, samplePool, ["逆转"], topN: 1);
+Check(revRecs.Length == 1 && revRecs[0].CardIds.All(id => sampleMap[id].U + sampleMap[id].R + sampleMap[id].D + sampleMap[id].L <= 9),
+    "Reverse recommendation selects low-edge cards");
+var ascRecs = DeckRecommender.RecommendLocal(samplePool, samplePool, ["同类强化"], topN: 1);
+Check(ascRecs.Length == 1 && ascRecs[0].CardIds.Count(id => sampleMap[id].Type == 1) >= 3,
+    "Ascension recommendation clusters matching card types");
 
 // Battlehall Room Matching automation policy checks
 var t0 = new DateTime(2026, 12, 8, 12, 0, 0, DateTimeKind.Utc);

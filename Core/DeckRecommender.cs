@@ -1,0 +1,466 @@
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace SirenTriad.Core;
+
+public sealed record CatalogCard(
+    int Id,
+    string Name,
+    int U,
+    int R,
+    int D,
+    int L,
+    int Type,
+    string TypeName,
+    int Rarity)
+{
+    public string FormatSides() => $"{Fmt(U)}/{Fmt(R)}/{Fmt(D)}/{Fmt(L)}";
+    private static string Fmt(int v) => v == 10 ? "A" : v.ToString();
+}
+
+public sealed record CatalogNpc(uint TriadRowId, string Name, int[] CardIds, string[] FixedRules);
+
+public sealed record RecommendedDeck(
+    ushort[] CardIds,
+    double Score,
+    string[] Reasons,
+    string Source);
+
+public sealed record DeckRecommendReport(
+    RecommendedDeck[] Decks,
+    string Source,
+    string Note);
+
+public static class DeckRecommender
+{
+    public static readonly string[] TacticalRules =
+    [
+        "同数", "加算", "逆转", "王牌杀手", "同类强化", "同类弱化", "秩序", "混乱",
+    ];
+
+    public static bool IsLegalPlayerDeck(IReadOnlyList<int> cardIds, IReadOnlyDictionary<int, CatalogCard> catalog)
+    {
+        if (cardIds.Count != 5) return false;
+        var seen = new HashSet<int>();
+        var star4Plus = 0;
+        var star5 = 0;
+        foreach (var id in cardIds)
+        {
+            if (id <= 0 || !seen.Add(id) || !catalog.TryGetValue(id, out var card)) return false;
+            if (card.Rarity >= 4) star4Plus++;
+            if (card.Rarity >= 5) star5++;
+        }
+        return star4Plus <= 2 && star5 <= 1;
+    }
+
+    public static int[] BuildPvpOpponentPool(IReadOnlyList<CatalogCard> allCards, IReadOnlyList<string> rules)
+    {
+        var ruleSet = NormalizeTacticalRules(rules);
+        var valid = allCards.Where(c => c.Id > 0 && c.U > 0 && c.R > 0 && c.D > 0 && c.L > 0).ToList();
+        if (valid.Count < 5) return [];
+
+        if (ruleSet.Contains("逆转"))
+        {
+            return valid
+                .OrderByDescending(c => ScoreSingleCard(c, ruleSet, []))
+                .ThenBy(c => c.U + c.R + c.D + c.L)
+                .Take(16)
+                .Select(c => c.Id)
+                .ToArray();
+        }
+
+        // Approximate realistic PvP opponent star mix (<=1 ★5, <=2 ★4+5 per deck)
+        // rather than feeding 16 all-5-star cards that players cannot legally field together.
+        var star5 = valid.Where(c => c.Rarity >= 5).OrderByDescending(c => ScoreSingleCard(c, ruleSet, [])).Take(2);
+        var star4 = valid.Where(c => c.Rarity == 4).OrderByDescending(c => ScoreSingleCard(c, ruleSet, [])).Take(4);
+        var starLow = valid.Where(c => c.Rarity <= 3).OrderByDescending(c => ScoreSingleCard(c, ruleSet, [])).Take(10);
+        return star5.Concat(star4).Concat(starLow).Select(c => c.Id).Distinct().ToArray();
+    }
+
+    public static RecommendedDeck[] RecommendLocal(
+        IReadOnlyList<CatalogCard> ownedCards,
+        IReadOnlyList<CatalogCard> opponentPool,
+        IReadOnlyList<string> rules,
+        int topN = 3)
+    {
+        var ruleSet = NormalizeTacticalRules(rules);
+        var distinctOwned = ownedCards
+            .Where(c => c.Id > 0 && c.U > 0 && c.R > 0 && c.D > 0 && c.L > 0)
+            .GroupBy(c => c.Id)
+            .Select(g => g.First())
+            .ToList();
+        if (distinctOwned.Count < 5) return [];
+
+        var ranked = distinctOwned
+            .Select(c => (Card: c, Score: ScoreSingleCard(c, ruleSet, opponentPool)))
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Card.Id)
+            .ToList();
+
+        var b5 = ranked.Where(x => x.Card.Rarity >= 5).Take(5).Select(x => x.Card).ToArray();
+        var b4 = ranked.Where(x => x.Card.Rarity == 4).Take(8).Select(x => x.Card).ToArray();
+        var bLow = ranked.Where(x => x.Card.Rarity <= 3)
+            .Take(ruleSet.Contains("逆转") || ruleSet.Contains("混乱") ? 16 : 14)
+            .Select(x => x.Card)
+            .ToArray();
+
+        // For Ascension (同类强化), ensure top typed cards of the richest owned type are also included in bLow.
+        if (ruleSet.Contains("同类强化"))
+        {
+            var topType = distinctOwned.Where(c => c.Type > 0)
+                .GroupBy(c => c.Type)
+                .OrderByDescending(g => g.Count())
+                .FirstOrDefault()?.Key ?? 0;
+            if (topType > 0)
+            {
+                var typedLow = ranked.Where(x => x.Card.Rarity <= 3 && x.Card.Type == topType)
+                    .Take(5).Select(x => x.Card);
+                bLow = bLow.Concat(typedLow).GroupBy(c => c.Id).Select(g => g.First()).ToArray();
+            }
+        }
+
+        (int N5, int N4, int NLow)[] distributions =
+        [
+            (1, 1, 3),
+            (1, 0, 4),
+            (0, 2, 3),
+            (0, 1, 4),
+            (0, 0, 5),
+        ];
+
+        var singleScores = ranked.ToDictionary(x => x.Card.Id, x => x.Score);
+        var evaluated = new List<(double Score, CatalogCard[] Deck, string[] Reasons)>();
+        var buf = new CatalogCard[5];
+
+        foreach (var (n5, n4, nLow) in distributions)
+        {
+            if (b5.Length < n5 || b4.Length < n4 || bLow.Length < nLow) continue;
+            foreach (var c5 in Combinations(b5, n5))
+            foreach (var c4 in Combinations(b4, n4))
+            foreach (var cLow in Combinations(bLow, nLow))
+            {
+                var k = 0;
+                foreach (var c in c5) buf[k++] = c;
+                foreach (var c in c4) buf[k++] = c;
+                foreach (var c in cLow) buf[k++] = c;
+                var (score, reasons) = ScoreDeck(buf, ruleSet, singleScores);
+                evaluated.Add((score, OrderDeckForRules(buf, ruleSet, singleScores), reasons));
+            }
+        }
+
+        if (evaluated.Count == 0) return [];
+
+        var maxRaw = evaluated.Max(e => e.Score);
+        var results = new List<RecommendedDeck>();
+        foreach (var item in evaluated.OrderByDescending(e => e.Score))
+        {
+            var ids = item.Deck.Select(c => (ushort)c.Id).ToArray();
+            // Avoid returning multiple permutations of the exact same 5 cards.
+            var keySet = ids.ToHashSet();
+            if (results.Any(r => r.CardIds.All(keySet.Contains))) continue;
+            // Normalize into a readable 0..100 score scale.
+            var displayScore = maxRaw > 0 ? Math.Clamp(item.Score / Math.Max(maxRaw, 80.0) * 85.0 + 10.0, 1.0, 99.9) : 50.0;
+            results.Add(new RecommendedDeck(ids, Math.Round(displayScore, 1), item.Reasons, "本地规则启发推荐"));
+            if (results.Count >= Math.Max(1, topN)) break;
+        }
+        return results.ToArray();
+    }
+
+    public static string[] NormalizeTacticalRules(IEnumerable<string> rules) =>
+        rules.Where(r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => r.Trim())
+            .Where(r => TacticalRules.Contains(r, StringComparer.Ordinal))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+    private static int[] EffectiveSides(CatalogCard c, IReadOnlyList<string> rules)
+    {
+        var reverse = rules.Contains("逆转");
+        return reverse
+            ? [11 - c.U, 11 - c.R, 11 - c.D, 11 - c.L]
+            : [c.U, c.R, c.D, c.L];
+    }
+
+    private static double ScoreSingleCard(CatalogCard c, IReadOnlyList<string> rules, IReadOnlyList<CatalogCard> opponents)
+    {
+        var reverse = rules.Contains("逆转");
+        var chaos = rules.Contains("混乱");
+        var raw = new[] { c.U, c.R, c.D, c.L };
+        var eff = EffectiveSides(c, rules);
+
+        var highEdges = eff.Count(v => v >= 8);
+        var lowEdges = eff.Count(v => v <= 3);
+        var adjacentHigh = false;
+        for (var i = 0; i < 4; i++)
+            if (eff[i] >= 8 && eff[(i + 1) % 4] >= 8) { adjacentHigh = true; break; }
+
+        var starBonus = reverse ? 0.0 : c.Rarity * 3.0;
+        var score = eff.Sum() * 2.2 + highEdges * 7.0 - lowEdges * 3.0 + starBonus + (adjacentHigh ? 6.0 : 0.0);
+
+        if (chaos)
+        {
+            var sorted = eff.Order().ToArray();
+            score += sorted[1] * 2.5 + sorted[0] * 1.0;
+            if (eff.Count(v => v >= 7) >= 3) score += 8.0;
+            if (eff.Count(v => v <= 2) >= 2) score -= 8.0;
+        }
+        if (rules.Contains("同数"))
+        {
+            var repeats = 4 - raw.Distinct().Count();
+            score += repeats * 8.0;
+        }
+        if (rules.Contains("加算"))
+        {
+            var hits = 0;
+            for (var i = 0; i < 4; i++)
+            for (var j = i + 1; j < 4; j++)
+                if (raw[i] + raw[j] is >= 8 and <= 13) hits++;
+            score += Math.Min(hits * 2.5, 14.0);
+        }
+        if (reverse)
+        {
+            var avg = raw.Average();
+            var lowCount = raw.Count(v => v <= 3);
+            score += lowCount * 4.5 + (avg <= 4.25 ? 14.0 : avg <= 5.0 ? 6.0 : avg >= 7.0 ? -12.0 : 0.0);
+        }
+        if (rules.Contains("王牌杀手"))
+        {
+            if (reverse)
+            {
+                score += raw.Count(v => v == 2) * 4.0 + Math.Min(raw.Count(v => v == 10), 2) * 3.0;
+            }
+            else
+            {
+                score += raw.Count(v => v == 9) * 4.0 + Math.Min(raw.Count(v => v == 1), 2) * 3.0;
+            }
+        }
+        if (rules.Contains("同类强化") && c.Type > 0) score += 4.5;
+        if (rules.Contains("同类弱化") && c.Type == 0) score += 4.5;
+
+        if (opponents.Count > 0)
+        {
+            var fallenAce = rules.Contains("王牌杀手");
+            var matchup = 0.0;
+            foreach (var opp in opponents)
+            {
+                matchup += CompareEdge(c.U, opp.D, reverse, fallenAce);
+                matchup += CompareEdge(c.R, opp.L, reverse, fallenAce);
+                matchup += CompareEdge(c.D, opp.U, reverse, fallenAce);
+                matchup += CompareEdge(c.L, opp.R, reverse, fallenAce);
+            }
+            score += matchup / opponents.Count;
+        }
+
+        return score;
+    }
+
+    private static double CompareEdge(int myVal, int oppVal, bool reverse, bool fallenAce)
+    {
+        int cmp;
+        if (fallenAce && ((myVal == 1 && oppVal == 10) || (myVal == 10 && oppVal == 1)))
+            cmp = reverse ? (myVal == 10 ? 1 : -1) : (myVal == 1 ? 1 : -1);
+        else if (myVal == oppVal)
+            cmp = 0;
+        else
+            cmp = (reverse ? myVal < oppVal : myVal > oppVal) ? 1 : -1;
+
+        return cmp > 0 ? 2.2 : cmp == 0 ? 0.4 : -1.4;
+    }
+
+    private static (double Score, string[] Reasons) ScoreDeck(
+        CatalogCard[] deck,
+        IReadOnlyList<string> rules,
+        IReadOnlyDictionary<int, double> singleScores)
+    {
+        var score = deck.Average(c => singleScores[c.Id]);
+        var reasons = new List<string>();
+        var effs = deck.Select(c => EffectiveSides(c, rules)).ToArray();
+
+        var strongSides = 0;
+        for (var side = 0; side < 4; side++)
+            if (effs.Max(e => e[side]) >= 8) strongSides++;
+        score += strongSides * 4.0;
+        if (strongSides == 4) reasons.Add("四向均有强边覆盖");
+
+        if (rules.Contains("逆转")) reasons.Add("低边值适配逆转");
+        if (rules.Contains("王牌杀手"))
+        {
+            var targetEdge = rules.Contains("逆转") ? 2 : 9;
+            if (deck.Sum(c => new[] { c.U, c.R, c.D, c.L }.Count(v => v == targetEdge)) >= 4)
+                reasons.Add(rules.Contains("逆转") ? "多2边适配逆转王牌杀手" : "高9边防王牌杀手反杀");
+        }
+        if (rules.Contains("同数") && deck.Any(c => 4 - new[] { c.U, c.R, c.D, c.L }.Distinct().Count() >= 2))
+            reasons.Add("重复边值易触发同数");
+        if (rules.Contains("加算"))
+            reasons.Add("包含高频加算边和");
+        if (rules.Contains("混乱"))
+        {
+            var minStrong = Enumerable.Range(0, 4).Min(side => effs.Count(e => e[side] >= 7));
+            var weakPenalty = Enumerable.Range(0, 4).Sum(side => Math.Max(0, effs.Count(e => e[side] <= 3) - 2) * 4.0);
+            score += minStrong * 5.0 - weakPenalty;
+            if (minStrong >= 2) reasons.Add("混乱四向强边分布均衡");
+        }
+        if (rules.Contains("同类强化"))
+        {
+            var bestCluster = deck.Where(c => c.Type > 0).GroupBy(c => c.Type).Select(g => g.Count()).DefaultIfEmpty(0).Max();
+            if (bestCluster >= 3)
+            {
+                score += bestCluster * 5.5;
+                reasons.Add($"同类强化协同（同类型 {bestCluster} 张）");
+            }
+        }
+        if (rules.Contains("同类弱化"))
+        {
+            var dupTyped = deck.Where(c => c.Type > 0).GroupBy(c => c.Type).Sum(g => Math.Max(0, g.Count() - 1));
+            score -= dupTyped * 6.0;
+            if (dupTyped == 0) reasons.Add("规避同类弱化叠层");
+        }
+        if (rules.Contains("秩序")) reasons.Add("已按秩序出牌顺序排布");
+        if (reasons.Count == 0) reasons.Add("满足星级上限的综合高强卡组");
+
+        return (score, reasons.Take(4).ToArray());
+    }
+
+    private static CatalogCard[] OrderDeckForRules(
+        CatalogCard[] deck,
+        IReadOnlyList<string> rules,
+        IReadOnlyDictionary<int, double> singleScores)
+    {
+        var byStrength = deck.OrderByDescending(c => singleScores[c.Id]).ThenBy(c => c.Id).ToArray();
+        if (!rules.Contains("秩序")) return byStrength;
+        // Under Order, place a solid mid-high opener first, keep highest-star finisher for mid/late swing.
+        return [byStrength[1], byStrength[3], byStrength[0], byStrength[2], byStrength[4]];
+    }
+
+    private static IEnumerable<CatalogCard[]> Combinations(CatalogCard[] items, int count)
+    {
+        if (count == 0) { yield return []; yield break; }
+        if (count > items.Length) yield break;
+        var idx = new int[count];
+        for (var i = 0; i < count; i++) idx[i] = i;
+        while (true)
+        {
+            var res = new CatalogCard[count];
+            for (var i = 0; i < count; i++) res[i] = items[idx[i]];
+            yield return res;
+
+            var pos = count - 1;
+            while (pos >= 0 && idx[pos] == items.Length - count + pos) pos--;
+            if (pos < 0) yield break;
+            idx[pos]++;
+            for (var j = pos + 1; j < count; j++) idx[j] = idx[j - 1] + 1;
+        }
+    }
+}
+
+public sealed class DeckRecommendClient : IDisposable
+{
+    private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(25) };
+
+    public async Task<DeckRecommendReport> RecommendAsync(
+        string serviceBaseUrl,
+        IReadOnlyList<CatalogCard> ownedCards,
+        IReadOnlyList<CatalogCard> allCards,
+        int[] opponentPoolIds,
+        string[] rules,
+        int topN,
+        CancellationToken ct)
+    {
+        var catalogById = allCards.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
+        var ownedSet = ownedCards.Select(c => c.Id).ToHashSet();
+        var tacticalRules = DeckRecommender.NormalizeTacticalRules(rules);
+        var effectiveOppIds = opponentPoolIds.Length >= 5
+            ? opponentPoolIds
+            : DeckRecommender.BuildPvpOpponentPool(allCards, tacticalRules);
+
+        var oppCards = effectiveOppIds
+            .Where(catalogById.ContainsKey)
+            .Select(id => catalogById[id])
+            .ToArray();
+
+        string? backendError = null;
+        if (!string.IsNullOrWhiteSpace(serviceBaseUrl) && effectiveOppIds.Length >= 5)
+        {
+            try
+            {
+                var url = serviceBaseUrl.TrimEnd('/') + "/api/recommend";
+                var payload = new
+                {
+                    ownedIds = ownedCards.Select(c => c.Id).Distinct().ToArray(),
+                    npcIds = effectiveOppIds,
+                    rules = tacticalRules,
+                    topN = Math.Clamp(topN, 1, 5),
+                };
+
+                using var response = await http.PostAsJsonAsync(url, payload, ct).ConfigureAwait(false);
+                var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                {
+                    var parsed = JsonSerializer.Deserialize<RecommendResponseDto>(body);
+                    var rawList = new List<DeckResultDto>();
+                    if (parsed?.Results is { Count: > 0 }) rawList.AddRange(parsed.Results);
+                    else if (parsed?.Best != null) rawList.Add(parsed.Best);
+
+                    var validDecks = new List<RecommendedDeck>();
+                    foreach (var item in rawList)
+                    {
+                        if (item.Deck is not { Count: 5 }) continue;
+                        var ids = item.Deck.Select(c => c.Id).ToArray();
+                        if (!ids.All(ownedSet.Contains)) continue;
+                        if (!DeckRecommender.IsLegalPlayerDeck(ids, catalogById)) continue;
+                        validDecks.Add(new RecommendedDeck(
+                            ids.Select(id => (ushort)id).ToArray(),
+                            Math.Round(item.FinalScore, 1),
+                            item.Reasons?.Where(r => !string.IsNullOrWhiteSpace(r)).ToArray() ?? [],
+                            "TTC Siren 模拟推荐"));
+                        if (validDecks.Count >= Math.Clamp(topN, 1, 5)) break;
+                    }
+
+                    if (validDecks.Count > 0)
+                        return new DeckRecommendReport(validDecks.ToArray(), "TTC Siren 模拟推荐", "");
+                    backendError = "服务端未返回合法卡组";
+                }
+                else
+                {
+                    backendError = $"HTTP {(int)response.StatusCode}";
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                backendError = ex.Message;
+            }
+        }
+
+        var local = DeckRecommender.RecommendLocal(ownedCards, oppCards, tacticalRules, Math.Clamp(topN, 1, 5));
+        var note = backendError == null
+            ? "已使用本地规则启发推荐"
+            : $"本地服务 /api/recommend 未返回（{backendError}），已回退本地规则启发推荐";
+        return new DeckRecommendReport(local, "本地规则启发推荐", note);
+    }
+
+    public void Dispose() => http.Dispose();
+
+    private sealed class RecommendResponseDto
+    {
+        [JsonPropertyName("best")] public DeckResultDto? Best { get; set; }
+        [JsonPropertyName("results")] public List<DeckResultDto>? Results { get; set; }
+    }
+
+    private sealed class DeckResultDto
+    {
+        [JsonPropertyName("deck")] public List<CardDto>? Deck { get; set; }
+        [JsonPropertyName("final_score")] public double FinalScore { get; set; }
+        [JsonPropertyName("reasons")] public List<string>? Reasons { get; set; }
+    }
+
+    private sealed class CardDto
+    {
+        [JsonPropertyName("id")] public int Id { get; set; }
+    }
+}

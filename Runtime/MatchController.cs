@@ -26,6 +26,7 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
     public string Status { get; private set; } = "等待对局";
     public string LastRequest { get; private set; } = "";
     public string LastResponse { get; private set; } = "";
+    public ReadDiagnostics? LastDiagnostics => reader.LastDiagnostics;
 
     public void SetAutoPlay(bool value)
     {
