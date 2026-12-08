@@ -13,6 +13,7 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
     private Snapshot? requested;
     private DateTime solveStartedAt;
     private long loggedSession = -1;
+    private long loggedHandsSession = -1;
     private string pvpPoolCacheKey = "";
     private int[] pvpPoolCache = [];
     private string stableKey = "";
@@ -59,6 +60,12 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
                     s.Session, s.IsPlayerMatch, s.MyOwner, s.Opponent, s.Rules, d?.BlueName ?? "", d?.RedName ?? "",
                     d?.BlueUnlockedCount ?? 0, d?.RedUnlockedCount ?? 0);
             }
+            if (s.Session != loggedHandsSession && s.MyOwner is 1 or 2 && s.Problem.Length == 0)
+            {
+                loggedHandsSession = s.Session;
+                log.Information("[Match] Hands session={Session} my=[{My}] opp=[{Opp}]",
+                    s.Session, FormatCards(s.MyHand), FormatCards(s.OppHand));
+            }
             if (waitingForPlacement)
             {
                 if (s.Session != sentSession || s.Placed > sentCount)
@@ -100,8 +107,8 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
                     LastResponse = System.Text.Json.JsonSerializer.Serialize(response);
                     if (requested?.Key == s.Key) Move = MoveValidation.Validate(s, response);
                     Status = Move?.Description ?? "已丢弃过期建议";
-                    log.Information("[Match] Solved in {Ms:F0}ms -> {Move} (engine={Engine}, clockLeft={Clock}s)",
-                        elapsedMs, Status, response.Engine ?? "unknown", reader.ActiveTurnSecondsLeft ?? -1);
+                    log.Information("[Match] Solved in {Ms:F0}ms -> {Move} (engine={Engine}, clockLeft={Clock}s, board=[{Board}])",
+                        elapsedMs, Status, response.Engine ?? "unknown", reader.ActiveTurnSecondsLeft ?? -1, FormatBoard(s.Board));
                 }
                 catch (Exception e)
                 {
@@ -195,6 +202,16 @@ public sealed class MatchController(GameReader reader, Configuration config, IPl
         pvpPoolCache = DeckRecommender.BuildPvpOpponentPool(reader.Catalog.AllCards, tacticalRules);
         return pvpPoolCache;
     }
+
+    private static string FormatCards(Card[] cards) =>
+        string.Join(' ', cards.Select((c, i) =>
+            !c.Present ? $"{i + 1}:-"
+            : !c.Known ? $"{i + 1}:?"
+            : $"{i + 1}:#{c.Id}({c.U}/{c.R}/{c.D}/{c.L},t{c.Type},s{c.Rarity})"));
+
+    private static string FormatBoard(Card[] board) =>
+        string.Join(' ', board.Select((c, i) =>
+            !c.Present ? "" : $"{i}:{(c.Owner == 1 ? 'B' : 'R')}#{c.Id}").Where(x => x.Length > 0));
 
     private void Cancel()
     {

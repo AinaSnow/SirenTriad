@@ -44,6 +44,8 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
     private int sessionOwner;
     private int sessionFirstPlayer;
     private DateTime? bannerBlockedSince;
+    private DateTime? pvpClockWaitSince;
+    private int pvpClockWaitPlaced = -1;
 
     public GameCatalog Catalog => catalog;
     public string Status { get; private set; } = "等待幻卡对局";
@@ -61,6 +63,8 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             sessionOwner = 0;
             sessionFirstPlayer = 0;
             bannerBlockedSince = null;
+            pvpClockWaitSince = null;
+            pvpClockWaitPlaced = -1;
             ActiveTurnSecondsLeft = null;
             Status = "等待幻卡对局";
             return null;
@@ -116,6 +120,8 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             sessionOwner = 0;
             sessionFirstPlayer = 0;
             bannerBlockedSince = null;
+            pvpClockWaitSince = null;
+            pvpClockWaitPlaced = -1;
         }
         lastAddress = (nint)addon; lastCount = count; lastNames = names;
 
@@ -156,6 +162,24 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             bannerBlockedSince = null;
         }
 
+        var waitingForTurnClock = false;
+        if (playerMatch && count > 0 && owner is 1 or 2 && current == owner && ActiveTurnSecondsLeft is not > 0)
+        {
+            if (pvpClockWaitPlaced != count)
+            {
+                pvpClockWaitPlaced = count;
+                pvpClockWaitSince = DateTime.UtcNow;
+            }
+            var waitElapsed = pvpClockWaitSince is { } since ? DateTime.UtcNow - since : TimeSpan.Zero;
+            waitingForTurnClock = OwnerResolver.ShouldWaitForPvpTurnClock(
+                playerMatch, count, owner, current, ActiveTurnSecondsLeft, waitElapsed);
+        }
+        else if (current != owner || ActiveTurnSecondsLeft is > 0)
+        {
+            pvpClockWaitSince = null;
+            pvpClockWaitPlaced = -1;
+        }
+
         LastDiagnostics = new ReadDiagnostics(local, blueName, redName, atkBlueName, atkRedName,
             blueUnlocked, redUnlocked, sessionOwner, sessionFirstPlayer, blueTimerSec, redTimerSec, bannerBlocking, (byte)addon->TurnState);
 
@@ -165,6 +189,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         else if (board.Any(c => c.Present && (!c.Known || c.Owner is not (1 or 2)))) problem = "棋盘数据尚未完整";
         else if ((owner == 2 ? red : blue).Any(c => c.Present && !c.Known)) problem = "我方存在未识别手牌";
         else if (bannerBlocking) problem = "等待回合提示动画结束";
+        else if (waitingForTurnClock) problem = "等待对手翻牌动画与我方计时就绪";
 
         var opponentName = owner == 2 && blueName.Length > 0 ? blueName : redName;
         var snapshot = new Snapshot(session, owner, current, (byte)addon->TurnState, playerMatch, rules,

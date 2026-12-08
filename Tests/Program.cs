@@ -137,6 +137,14 @@ Check(MoveRequest.From(unknown, true, 3, [1, 2, 3, 4, 5]).NpcIds.Length == 5,
     "explicit PvP meta opponent pool is transmitted when opponent has hidden cards");
 Check(MoveRequest.From(blue, true, 3, [1, 2, 3, 4, 5]).NpcIds.Length == 0,
     "PvP All-Open match with no hidden opponent cards sends empty opponent pool");
+Check(OwnerResolver.ShouldWaitForPvpTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(500)),
+    "PvP turn waits for clock to reappear during opponent flip animation");
+Check(!OwnerResolver.ShouldWaitForPvpTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: 92, TimeSpan.FromMilliseconds(500)),
+    "PvP turn proceeds immediately once local player clock is active");
+Check(!OwnerResolver.ShouldWaitForPvpTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(2600)),
+    "PvP clock wait falls back safely after 2.5s cap");
+Check(!OwnerResolver.ShouldWaitForPvpTurnClock(false, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(100)),
+    "NPC match never waits for PvP clock");
 Check(Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 12, true) - 8.0) < 0.01
     && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 4, true) - 0.5) < 0.01
     && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, null, true) - 5.0) < 0.01

@@ -130,6 +130,25 @@ public static class OwnerResolver
         return isPlayerMatch ? Math.Min(budget, 5.0) : budget;
     }
 
+    /// <summary>
+    /// After an opponent plays a card in PvP (placed > 0), FFXIV keeps the local player's clock hidden while
+    /// capture/flip/modifier animations run (typically 0.8~2.2s), and unhides it only once board owners are final.
+    /// Waiting for clock > 0 (capped at 2.5s fallback) prevents solving &amp; playing on stale pre-flip board owners.
+    /// </summary>
+    public static bool ShouldWaitForPvpTurnClock(
+        bool isPlayerMatch,
+        int placed,
+        int owner,
+        int currentTurn,
+        int? activeTurnSecondsLeft,
+        TimeSpan waitElapsed) =>
+        isPlayerMatch
+        && placed > 0
+        && owner is 1 or 2
+        && currentTurn == owner
+        && activeTurnSecondsLeft is not > 0
+        && waitElapsed < TimeSpan.FromMilliseconds(2500);
+
     private static string TrimName(string value)
     {
         if (string.IsNullOrEmpty(value)) return "";
