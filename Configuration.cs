@@ -13,4 +13,6 @@ public sealed class Configuration : IPluginConfiguration
     public bool NpcEnabled = true;
     public bool PlayerEnabled = true;
     public int OwnerOverride;
+    public int BattlehallDeckSlot;
+    public int BattlehallMaxMatches;
 }

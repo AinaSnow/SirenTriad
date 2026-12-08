@@ -48,10 +48,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         }
         var playerMatch = npcIds.Length == 0;
         var local = objects.LocalPlayer?.Name.ToString() ?? "";
-        var owner = ownerOverride is 1 or 2 ? ownerOverride
-            : local.Length > 0 && local == blueName ? 1
-            : local.Length > 0 && local == redName ? 2
-            : !playerMatch ? 1 : 0;
+        var owner = OwnerResolver.Resolve(ownerOverride, local, blueName, redName, playerMatch, blue, red);
         var blueTimer = TimerActive(addon->GetTextNodeById(128));
         var redTimer = TimerActive(addon->GetTextNodeById(170));
         var current = blueTimer != redTimer ? (blueTimer ? 1 : 2) : 0;

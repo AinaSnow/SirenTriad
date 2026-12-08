@@ -20,13 +20,18 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
     private bool needsAcknowledgment;
     public bool AutoPlay { get; private set; }
     public bool NeedsAck => needsAcknowledgment;
+    public bool StoppedByError { get; private set; }
     public Snapshot? Current { get; private set; }
     public Suggestion? Move { get; private set; }
     public string Status { get; private set; } = "等待对局";
     public string LastRequest { get; private set; } = "";
     public string LastResponse { get; private set; } = "";
 
-    public void SetAutoPlay(bool value) { AutoPlay = value && !needsAcknowledgment; }
+    public void SetAutoPlay(bool value)
+    {
+        AutoPlay = value && !needsAcknowledgment;
+        if (AutoPlay) StoppedByError = false;
+    }
 
     public void Tick()
     {
@@ -46,7 +51,7 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
                     waitingForPlacement = false;
                 else if (DateTime.UtcNow - sentAt > TimeSpan.FromSeconds(5))
                 {
-                    AutoPlay = false; needsAcknowledgment = true; waitingForPlacement = false;
+                    AutoPlay = false; needsAcknowledgment = true; StoppedByError = true; waitingForPlacement = false;
                     Status = "5 秒内未确认落子，自动出牌已停止；检查棋盘后点击重新分析";
                 }
             }
@@ -73,7 +78,7 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
                     if (requested?.Key == s.Key) Move = MoveValidation.Validate(s, response);
                     Status = Move?.Description ?? "已丢弃过期建议";
                 }
-                catch (Exception e) { AutoPlay = false; Status = "求解失败，已停自动出牌：" + e.Message; }
+                catch (Exception e) { AutoPlay = false; StoppedByError = true; Status = "求解失败，已停自动出牌：" + e.Message; }
                 finally { cancellation?.Dispose(); cancellation = null; requested = null; }
             }
             if (Move != null)
@@ -92,7 +97,7 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
         }
         catch (Exception e)
         {
-            Cancel(); Move = null; AutoPlay = false;
+            Cancel(); Move = null; AutoPlay = false; StoppedByError = true;
             Status = "读取失败，已暂停：" + e.Message;
         }
     }
@@ -106,14 +111,14 @@ public sealed class MatchController(GameReader reader, Configuration config) : I
         latch.Mark(s);
         waitingForPlacement = true; sentAt = DateTime.UtcNow; sentCount = s.Placed; sentSession = s.Session;
         try { Status = reader.Play(s, move, config.OwnerOverride) ? "已提交落子，等待棋盘确认" : "回调未确认，等待棋盘更新"; }
-        catch (Exception e) { AutoPlay = false; Status = "出牌失败：" + e.Message; }
+        catch (Exception e) { AutoPlay = false; StoppedByError = true; Status = "出牌失败：" + e.Message; }
         Move = null;
     }
 
     public void Reset()
     {
         Cancel(); Move = null; attemptedKey = stableKey = "";
-        needsAcknowledgment = false; waitingForPlacement = false; AutoPlay = false;
+        needsAcknowledgment = false; StoppedByError = false; waitingForPlacement = false; AutoPlay = false;
         latch.Reset(); Status = "准备重新分析";
     }
 

@@ -14,6 +14,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IFramework framework;
     private readonly Configuration config;
     private readonly MatchController controller;
+    private readonly BattlehallController battlehall;
     private readonly IpcProvider ipc;
     private readonly IPluginLog log;
     private bool visible = true;
@@ -21,14 +22,17 @@ public sealed class Plugin : IDalamudPlugin
     private string exportStatus = "";
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IFramework framework,
-        IGameGui gui, IDataManager data, IObjectTable objects, IPluginLog log)
+        IGameGui gui, IClientState clientState, IDataManager data, IObjectTable objects, IPluginLog log)
     {
         this.pi = pi; this.commands = commands; this.framework = framework; this.log = log;
         config = pi.GetPluginConfig() as Configuration ?? new Configuration();
         config.ThinkSeconds = Math.Clamp(config.ThinkSeconds, 0.5f, 10);
+        config.BattlehallDeckSlot = Math.Clamp(config.BattlehallDeckSlot, 0, 4);
+        config.BattlehallMaxMatches = Math.Clamp(config.BattlehallMaxMatches, 0, 99);
         controller = new(new GameReader(gui, objects, new GameCatalog(data)), config);
+        battlehall = new(gui, clientState, controller, config, log);
         ipc = new(pi, controller, config);
-        commands.AddHandler("/siren", new CommandInfo(OnCommand) { HelpMessage = "幻卡助手：打开窗口；/siren stop 停止自动出牌。" });
+        commands.AddHandler("/siren", new CommandInfo(OnCommand) { HelpMessage = "幻卡助手：打开窗口；/siren battlehall 切换对局室自动循环；/siren stop 停止自动。" });
         pi.UiBuilder.Draw += Draw;
         pi.UiBuilder.OpenConfigUi += Show;
         pi.UiBuilder.OpenMainUi += Show;
@@ -38,7 +42,17 @@ public sealed class Plugin : IDalamudPlugin
     private void Show() => visible = true;
     private void OnCommand(string command, string args)
     {
-        if (args.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase)) controller.SetAutoPlay(false);
+        var arg = args.Trim();
+        if (arg.Equals("stop", StringComparison.OrdinalIgnoreCase))
+        {
+            battlehall.SetEnabled(false);
+            controller.SetAutoPlay(false);
+        }
+        else if (arg.Equals("battlehall", StringComparison.OrdinalIgnoreCase)
+            || arg.Equals("bh", StringComparison.OrdinalIgnoreCase))
+        {
+            battlehall.SetEnabled(!battlehall.Enabled);
+        }
         else visible = !visible;
     }
     private void Update(IFramework _)
@@ -46,6 +60,7 @@ public sealed class Plugin : IDalamudPlugin
         if (DateTime.UtcNow < nextTick) return;
         nextTick = DateTime.UtcNow.AddMilliseconds(100);
         controller.Tick();
+        battlehall.Tick();
     }
 
     private void Draw()
@@ -59,13 +74,37 @@ public sealed class Plugin : IDalamudPlugin
             var automatic = controller.AutoPlay;
             if (ImGui.Checkbox("自动出牌（本次加载）", ref automatic)) controller.SetAutoPlay(automatic);
             ImGui.SameLine();
-            if (ImGui.Button("停止")) controller.SetAutoPlay(false);
+            if (ImGui.Button("停止"))
+            {
+                battlehall.SetEnabled(false);
+                controller.SetAutoPlay(false);
+            }
             ImGui.BeginDisabled(controller.Move == null);
             if (ImGui.Button("打出推荐牌")) controller.Play();
             ImGui.EndDisabled();
             ImGui.SameLine();
             if (ImGui.Button("重新分析")) controller.Reset();
-            ImGui.TextWrapped("手动开始对局并选择卡组后即可分析。请关闭其他幻卡插件的自动出牌，避免重复操作。首版尚待游戏内验证。");
+            ImGui.TextWrapped("请关闭其他幻卡插件的自动出牌，避免重复操作。");
+            ImGui.Separator();
+            var bhEnabled = battlehall.Enabled;
+            if (ImGui.Checkbox("对局室房间内匹配自动循环（本次加载）", ref bhEnabled))
+                battlehall.SetEnabled(bhEnabled);
+            ImGui.SetNextItemWidth(110);
+            var bhChanged = ImGui.Combo("默认卡组", ref config.BattlehallDeckSlot, "卡组 1\0卡组 2\0卡组 3\0卡组 4\0卡组 5\0");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(100);
+            if (ImGui.InputInt("目标局数", ref config.BattlehallMaxMatches))
+            {
+                config.BattlehallMaxMatches = Math.Clamp(config.BattlehallMaxMatches, 0, 99);
+                bhChanged = true;
+            }
+            ImGui.SameLine();
+            ImGui.TextDisabled("(0=无限)");
+            if (bhChanged) pi.SavePluginConfig(config);
+            ImGui.TextWrapped("对局室自动：" + battlehall.Status);
+            if (battlehall.Enabled && !config.PlayerEnabled)
+                ImGui.TextColored(new Vector4(1, 0.78f, 0.25f, 1), "提示：请在下方「连接与设置」开启「玩家／未知对手对局」，否则玩家对局不会自动出牌。");
+            ImGui.TextWrapped("在幻卡对局室内点一次「参加登录」开始排队；排到后将自动接战、确认规则、选卡组、出牌并继续排队，达到目标局数后自动取消参加登录并停止。");
             if (controller.Current is { } s)
             {
                 ImGui.Separator();
@@ -118,6 +157,8 @@ public sealed class Plugin : IDalamudPlugin
             var path = Path.Combine(folder, $"match-{DateTime.Now:yyyyMMdd-HHmmss}.json");
             var value = new { PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString(),
                 ClientSideLayout = "0x85=left,0x86=right", config.LegacyWireSides,
+                Battlehall = new { battlehall.Enabled, battlehall.MatchesCompleted, battlehall.Status,
+                    config.BattlehallDeckSlot, config.BattlehallMaxMatches },
                 controller.Current, controller.Status, controller.LastRequest, controller.LastResponse };
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(value, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
             exportStatus = path;

@@ -80,6 +80,114 @@ Check(MoveRequest.From(correctedCapture, false, 3).MyHand[3].R == 4,
 var correctedMove = MoveValidation.Validate(correctedCapture, new() { CardId = 444, Card = "U7 R4 D7 L9 星级:4", Pos = [0, 0] });
 Check(correctedMove.HandSlot == 3, "engine card 444 maps back to original fourth UI hand slot");
 Check(SolverClient.ReadError("{\"error\":\"\\u5361\\u724c\"}") == "卡牌", "HTTP errors decode escaped Unicode");
+
+// Cross-world PvP owner resolution checks
+Card Hidden(int owner) => new(0, 0, 0, 0, 0, owner, true, false);
+Card[] knownBlue = [Known(1, 1), Known(2, 1), Known(3, 1), Known(4, 1), Known(5, 1)];
+Card[] hiddenRed = [Hidden(2), Hidden(2), Hidden(2), Hidden(2), Hidden(2)];
+Card[] hiddenBlue = [Hidden(1), Hidden(1), Hidden(1), Hidden(1), Hidden(1)];
+Card[] knownRed = [Known(6, 2), Known(7, 2), Known(8, 2), Known(9, 2), Known(10, 2)];
+Check(OwnerResolver.Resolve(0, "Aina Snow", "Aina Snow\uE05DChocobo", "Other Player", true, knownBlue, knownRed) == 1,
+    "cross-world Private-Use suffix resolves blue owner");
+Check(OwnerResolver.Resolve(0, "Aina Snow", "Other Player", "Aina Snow@Chocobo", true, knownBlue, knownRed) == 2,
+    "cross-world @World suffix resolves red owner");
+Check(OwnerResolver.Resolve(0, "艾娜", "\uE05D艾娜\uE05D摩杜纳", "艾娜斯", true, knownBlue, knownRed) == 1,
+    "CJK name with cross-world glyph resolves cleanly without prefix collision");
+Check(OwnerResolver.Resolve(0, "艾娜", "艾娜斯", "对手", true, knownBlue, knownRed) == 0,
+    "CJK prefix collision is not falsely matched");
+Check(OwnerResolver.Resolve(0, "Alice", "Alicea", "Bob", true, knownBlue, knownRed) == 0,
+    "ASCII prefix collision is not falsely matched");
+Check(OwnerResolver.Resolve(0, "UnknownLocal", "PlayerA", "PlayerB", true, knownBlue, hiddenRed) == 1,
+    "known-hand fallback identifies blue owner in non-All-Open PvP");
+Check(OwnerResolver.Resolve(0, "UnknownLocal", "PlayerA", "PlayerB", true, hiddenBlue, knownRed) == 2,
+    "known-hand fallback identifies red owner in non-All-Open PvP");
+Check(OwnerResolver.Resolve(0, "UnknownLocal", "PlayerA", "PlayerB", true, knownBlue, knownRed) == 0,
+    "All-Open unmatched names do not guess owner");
+Check(OwnerResolver.Resolve(2, "Aina Snow", "Aina Snow", "Other", true, knownBlue, hiddenRed) == 2,
+    "explicit owner override takes precedence");
+
+// Battlehall Room Matching automation policy checks
+var t0 = new DateTime(2026, 12, 8, 12, 0, 0, DateTimeKind.Utc);
+BattlehallObservation Obs(DateTime now, uint territory = BattlehallAutoPolicy.BattlehallTerritoryId,
+    bool inMatch = false, bool needsAck = false, bool stoppedErr = false, string matchStatus = "",
+    bool status = false, bool confirm = false, int confirmMode = -1, bool ready = false,
+    bool ruleSet = false, bool ruleAnn = false, bool req = false, bool deck = false, bool result = false) =>
+    new(now, territory, inMatch, needsAck, stoppedErr, matchStatus, status, confirm, confirmMode,
+        ready, ruleSet, ruleAnn, req, deck, result);
+
+var bh = new BattlehallAutoPolicy();
+Check(!bh.Enabled, "battlehall automation disabled by default");
+Check(bh.Evaluate(Obs(t0, confirm: true, confirmMode: 2), 1, 0).Action == BattlehallActionKind.None,
+    "disabled policy never fires callbacks");
+
+bh.SetEnabled(true);
+Check(bh.Evaluate(Obs(t0, territory: 144, confirm: true, confirmMode: 2), 1, 0).Action == BattlehallActionKind.None
+    && bh.Evaluate(Obs(t0.AddSeconds(2), territory: 144, req: true), 1, 0).Action == BattlehallActionKind.None,
+    "non-Battlehall territory never fires any callback");
+
+// LovmConfirm mode guard (must ONLY accept mode == 2 for Triple Triad, ignore Chocobo=0 / LoVM=1)
+Check(bh.Evaluate(Obs(t0.AddSeconds(3), confirm: true, confirmMode: 1), 2, 2).Action == BattlehallActionKind.None
+    && bh.Evaluate(Obs(t0.AddSeconds(5), confirm: true, confirmMode: 1), 2, 2).Action == BattlehallActionKind.None,
+    "LovmConfirm ignores non-TripleTriad mode (LoVM=1)");
+Check(bh.Evaluate(Obs(t0.AddSeconds(6), confirm: true, confirmMode: 2), 2, 2).Action == BattlehallActionKind.None,
+    "LovmConfirm waits settle delay before accepting");
+Check(bh.Evaluate(Obs(t0.AddSeconds(6.6), confirm: true, confirmMode: 2), 2, 2).Action == BattlehallActionKind.AcceptMatchConfirm,
+    "LovmConfirm accepts TripleTriad match after settle");
+Check(bh.Evaluate(Obs(t0.AddSeconds(7.0), confirm: true, confirmMode: 2), 2, 2).Action == BattlehallActionKind.None,
+    "LovmConfirm respects retry cooldown");
+
+// RuleSetting -> Request -> SelDeck -> Match -> Result (Match 1 of 2: keep queueing)
+Check(bh.Evaluate(Obs(t0.AddSeconds(8), ruleSet: true), 2, 2).Action == BattlehallActionKind.None,
+    "RuleSetting waits settle");
+Check(bh.Evaluate(Obs(t0.AddSeconds(8.6), ruleSet: true), 2, 2).Action == BattlehallActionKind.ConfirmRuleSetting,
+    "RuleSetting confirms rules");
+Check(bh.Evaluate(Obs(t0.AddSeconds(10), req: true), 2, 2).Action == BattlehallActionKind.None,
+    "Request waits settle");
+Check(bh.Evaluate(Obs(t0.AddSeconds(10.6), req: true), 2, 2).Action == BattlehallActionKind.AcceptMatchRequest,
+    "Request accepts match start");
+Check(bh.Evaluate(Obs(t0.AddSeconds(12), deck: true), 2, 2).Action == BattlehallActionKind.None,
+    "SelDeck waits settle");
+var deckDecision = bh.Evaluate(Obs(t0.AddSeconds(12.6), deck: true), 2, 2);
+Check(deckDecision.Action == BattlehallActionKind.SelectDeck && deckDecision.DeckSlot == 2,
+    "SelDeck selects configured deck slot");
+
+// Result appears while TripleTriad is still visible behind it!
+Check(bh.Evaluate(Obs(t0.AddSeconds(20), inMatch: true, result: true), 2, 2).Action == BattlehallActionKind.None
+    && bh.MatchesCompleted == 1,
+    "Result increments match count once and takes precedence over background TripleTriad");
+Check(bh.Evaluate(Obs(t0.AddSeconds(20.9), inMatch: true, result: true), 2, 2).Action == BattlehallActionKind.CloseMatchResult
+    && bh.MatchesCompleted == 1 && bh.Enabled,
+    "Result below target limit closes without unregistering and does not double-count");
+Check(bh.Evaluate(Obs(t0.AddSeconds(22), status: true), 2, 2).Action == BattlehallActionKind.None && bh.Enabled,
+    "returns to queueing cleanly after match 1");
+
+// Match 2 of 2: reaches target limit -> unregister checkbox then close then stop!
+Check(bh.Evaluate(Obs(t0.AddSeconds(30), inMatch: true, result: true), 2, 2).Action == BattlehallActionKind.None
+    && bh.MatchesCompleted == 2,
+    "Match 2 result increments count to target limit");
+Check(bh.Evaluate(Obs(t0.AddSeconds(30.9), inMatch: true, result: true), 2, 2).Action == BattlehallActionKind.UnregisterMatchQueue,
+    "Result at target limit fires unregister checkbox callback first");
+Check(bh.Evaluate(Obs(t0.AddSeconds(31.0), inMatch: true, result: true), 2, 2).Action == BattlehallActionKind.None,
+    "waits short delay between unregister callback and close");
+Check(bh.Evaluate(Obs(t0.AddSeconds(31.2), inMatch: true, result: true), 2, 2).Action == BattlehallActionKind.CloseMatchResult,
+    "fires CloseMatchResult after unregister delay");
+Check(bh.Evaluate(Obs(t0.AddSeconds(32.0), confirm: true, confirmMode: 2), 2, 2).Action == BattlehallActionKind.None
+    && !bh.Enabled,
+    "stops cleanly once final result closes and refuses any subsequent confirm");
+
+// Match error / NeedsAck immediately pauses Battlehall automation
+bh.SetEnabled(true);
+Check(bh.MatchesCompleted == 0 && bh.Enabled, "re-enabling resets completed match counter");
+Check(bh.Evaluate(Obs(t0.AddSeconds(40), inMatch: true, stoppedErr: true, matchStatus: "求解失败"), 0, 0).Action == BattlehallActionKind.None
+    && !bh.Enabled && bh.Status.Contains("求解失败"),
+    "solver/placement error pauses battlehall automation with error reason");
+
+// Tournament RuleAnnounce never clicks anything
+bh.SetEnabled(true);
+Check(bh.Evaluate(Obs(t0.AddSeconds(50), ruleAnn: true), 0, 0).Action == BattlehallActionKind.None
+    && bh.Evaluate(Obs(t0.AddSeconds(55), ruleAnn: true), 0, 0).Action == BattlehallActionKind.None,
+    "Tournament RuleAnnounce is display-only and never fires callbacks");
+
 Console.WriteLine($"{passed} offline checks passed.");
 
 if (args.Length == 2)

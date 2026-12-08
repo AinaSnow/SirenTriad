@@ -2,11 +2,11 @@
   "Author": "AinaSnow",
   "Name": "Siren Triad · 幻卡助手",
   "InternalName": "SirenTriad",
-  "AssemblyVersion": "0.1.2.0",
+  "AssemblyVersion": "0.1.3.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "LoadRequiredState": 0,
-  "Punchline": "通过本地 TTC Siren 求解 NPC 和玩家幻卡对局。",
-  "Description": "读取幻卡棋盘、手牌和规则，调用本地 /ai_move 服务，提供推荐与可选自动出牌。无锦标赛区域限制；使用 /siren 打开窗口。自动出牌每次加载默认关闭。首版需在实际客户端验证。",
+  "Punchline": "通过本地 TTC Siren 求解 NPC 和玩家幻卡对局，支持对局室自动匹配循环。",
+  "Description": "读取幻卡棋盘、手牌和规则，调用本地 /ai_move 服务，提供推荐、可选自动出牌以及九宫幻卡对局室房间内匹配自动接战循环。使用 /siren 打开窗口，自动选项每次加载默认关闭。",
   "Tags": ["TripleTriad", "Siren", "幻卡"]
 }
