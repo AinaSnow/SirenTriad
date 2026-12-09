@@ -43,6 +43,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
     private string lastNames = "";
     private int sessionOwner;
     private int sessionFirstPlayer;
+    private bool sessionHasClock;
     private DateTime? bannerBlockedSince;
     private DateTime? pvpClockWaitSince;
     private int pvpClockWaitPlaced = -1;
@@ -62,6 +63,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             lastNames = "";
             sessionOwner = 0;
             sessionFirstPlayer = 0;
+            sessionHasClock = false;
             bannerBlockedSince = null;
             pvpClockWaitSince = null;
             pvpClockWaitPlaced = -1;
@@ -119,6 +121,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             session++;
             sessionOwner = 0;
             sessionFirstPlayer = 0;
+            sessionHasClock = false;
             bannerBlockedSince = null;
             pvpClockWaitSince = null;
             pvpClockWaitPlaced = -1;
@@ -145,6 +148,7 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
             blueTimer, redTimer, (byte)addon->TurnState, unlockedHandOwner, owner,
             count, blueInHand, redInHand, sessionFirstPlayer);
         ActiveTurnSecondsLeft = owner == 1 ? blueTimerSec : owner == 2 ? redTimerSec : null;
+        if (blueTimer || redTimer) sessionHasClock = true;
 
         var hasBannerText = DescendantText(addon->RootNode, 0).Any(t =>
             !string.Equals(t.Trim(), blueName, StringComparison.Ordinal)
@@ -163,7 +167,8 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
         }
 
         var waitingForTurnClock = false;
-        if (playerMatch && count > 0 && owner is 1 or 2 && current == owner && ActiveTurnSecondsLeft is not > 0)
+        var timedMatch = sessionHasClock || playerMatch;
+        if (timedMatch && count > 0 && owner is 1 or 2 && current == owner && ActiveTurnSecondsLeft is not > 0)
         {
             if (pvpClockWaitPlaced != count)
             {
@@ -171,8 +176,8 @@ public sealed unsafe class GameReader(IGameGui gui, IObjectTable objects, GameCa
                 pvpClockWaitSince = DateTime.UtcNow;
             }
             var waitElapsed = pvpClockWaitSince is { } since ? DateTime.UtcNow - since : TimeSpan.Zero;
-            waitingForTurnClock = OwnerResolver.ShouldWaitForPvpTurnClock(
-                playerMatch, count, owner, current, ActiveTurnSecondsLeft, waitElapsed);
+            waitingForTurnClock = OwnerResolver.ShouldWaitForTurnClock(
+                timedMatch, count, owner, current, ActiveTurnSecondsLeft, waitElapsed);
         }
         else if (current != owner || ActiveTurnSecondsLeft is > 0)
         {

@@ -131,18 +131,19 @@ public static class OwnerResolver
     }
 
     /// <summary>
-    /// After an opponent plays a card in PvP (placed > 0), FFXIV keeps the local player's clock hidden while
-    /// capture/flip/modifier animations run (typically 0.8~2.2s), and unhides it only once board owners are final.
-    /// Waiting for clock > 0 (capped at 2.5s fallback) prevents solving &amp; playing on stale pre-flip board owners.
+    /// After an opponent plays a card in any timed match (Battlehall PvP or Tournament NPC, placed > 0),
+    /// FFXIV keeps the local player's clock hidden while capture/flip/Chaos animations run (typically 0.6~2.2s),
+    /// and unhides it only once board owners and hand locks are final.
+    /// Waiting for clock > 0 (capped at 2.5s fallback) prevents solving &amp; playing on stale pre-flip states.
     /// </summary>
-    public static bool ShouldWaitForPvpTurnClock(
-        bool isPlayerMatch,
+    public static bool ShouldWaitForTurnClock(
+        bool sessionHasClock,
         int placed,
         int owner,
         int currentTurn,
         int? activeTurnSecondsLeft,
         TimeSpan waitElapsed) =>
-        isPlayerMatch
+        sessionHasClock
         && placed > 0
         && owner is 1 or 2
         && currentTurn == owner

@@ -118,12 +118,10 @@ public static class DeckRecommender
             .ThenBy(x => x.Card.Id)
             .ToList();
 
-        var b5 = ranked.Where(x => x.Card.Rarity >= 5).Take(5).Select(x => x.Card).ToArray();
-        var b4 = ranked.Where(x => x.Card.Rarity == 4).Take(8).Select(x => x.Card).ToArray();
-        var bLow = ranked.Where(x => x.Card.Rarity <= 3)
-            .Take(ruleSet.Contains("逆转") || ruleSet.Contains("混乱") ? 16 : 14)
-            .Select(x => x.Card)
-            .ToArray();
+        var b5 = SelectDiverseCandidates(ranked.Where(x => x.Card.Rarity >= 5).ToList(), ruleSet, topOverall: 2, perCorner: 1, maxTotal: 6);
+        var b4 = SelectDiverseCandidates(ranked.Where(x => x.Card.Rarity == 4).ToList(), ruleSet, topOverall: 4, perCorner: 1, maxTotal: 8);
+        var bLow = SelectDiverseCandidates(ranked.Where(x => x.Card.Rarity <= 3).ToList(), ruleSet, topOverall: 6, perCorner: 2,
+            maxTotal: ruleSet.Contains("逆转") || ruleSet.Contains("混乱") ? 16 : 14);
 
         // For Ascension (同类强化), ensure top typed cards of the richest owned type are also included in bLow.
         if (ruleSet.Contains("同类强化"))
@@ -210,14 +208,28 @@ public static class DeckRecommender
         var raw = new[] { c.U, c.R, c.D, c.L };
         var eff = EffectiveSides(c, rules);
 
-        var highEdges = eff.Count(v => v >= 8);
+        var aceEdges = eff.Count(v => v >= 10);
+        var nineEdges = eff.Count(v => v == 9);
+        var eightEdges = eff.Count(v => v == 8);
         var lowEdges = eff.Count(v => v <= 3);
         var adjacentHigh = false;
+        var adjacentNinePlus = false;
         for (var i = 0; i < 4; i++)
-            if (eff[i] >= 8 && eff[(i + 1) % 4] >= 8) { adjacentHigh = true; break; }
+        {
+            var a = eff[i];
+            var b = eff[(i + 1) % 4];
+            if (a >= 8 && b >= 8)
+            {
+                adjacentHigh = true;
+                if (a >= 9 || b >= 9) adjacentNinePlus = true;
+            }
+        }
 
-        var starBonus = reverse ? 0.0 : c.Rarity * 3.0;
-        var score = eff.Sum() * 2.2 + highEdges * 7.0 - lowEdges * 3.0 + starBonus + (adjacentHigh ? 6.0 : 0.0);
+        var starBonus = reverse ? 0.0 : c.Rarity * 2.5;
+        // Differentiate A(10) > 9 > 8: in real matches 8 only ties 8, while 9/A actually capture 8/9 edges.
+        var highEdgeScore = aceEdges * 11.5 + nineEdges * 9.5 + eightEdges * 5.8;
+        var score = eff.Sum() * 2.2 + highEdgeScore - lowEdges * 3.0 + starBonus
+            + (adjacentHigh ? 5.5 : 0.0) + (adjacentNinePlus ? 4.0 : 0.0);
 
         if (chaos)
         {
@@ -302,7 +314,49 @@ public static class DeckRecommender
         for (var side = 0; side < 4; side++)
             if (effs.Max(e => e[side]) >= 8) strongSides++;
         score += strongSides * 4.0;
-        if (strongSides == 4) reasons.Add("四向均有强边覆盖");
+
+        // Corner diversity & 9/A capture power: avoid stacking 3-4 cards on the exact same corner (e.g. D8/L8)
+        // and avoid decks whose max edge is only 8 (unable to capture enemy 8-edges without combos).
+        var cornerCounts = new int[4]; // 0=UR, 1=RD, 2=DL, 3=LU
+        var primaryCornerCounts = new int[4];
+        foreach (var e in effs)
+        {
+            var bestCorner = -1;
+            var bestCornerSum = -1;
+            for (var corner = 0; corner < 4; corner++)
+            {
+                var a = e[corner];
+                var b = e[(corner + 1) % 4];
+                if (a >= 8 && b >= 8) cornerCounts[corner]++;
+                var pairSum = a + b;
+                if (pairSum > bestCornerSum) { bestCornerSum = pairSum; bestCorner = corner; }
+            }
+            if (bestCorner >= 0 && bestCornerSum >= 15) primaryCornerCounts[bestCorner]++;
+        }
+        var distinctCorners = cornerCounts.Count(c => c > 0);
+        score += distinctCorners * 5.0;
+        var maxPrimaryStack = primaryCornerCounts.Max();
+        if (maxPrimaryStack >= 3) score -= (maxPrimaryStack - 2) * 8.5;
+
+        var ninePlusEdges = effs.Sum(e => e.Count(v => v >= 9));
+        if (!rules.Contains("逆转"))
+        {
+            score += Math.Min(ninePlusEdges, 6) * 2.2;
+            if (ninePlusEdges == 0) score -= 12.0;
+        }
+
+        if (distinctCorners >= 3) reasons.Add($"覆盖 {distinctCorners} 个角位方向");
+        else if (strongSides == 4) reasons.Add("四向均有强边覆盖");
+        if (!rules.Contains("逆转") && ninePlusEdges >= 3) reasons.Add($"含 {ninePlusEdges} 条 9/A 压制 8 边");
+
+        // General / Double Roulette resilience when no fixed tactical rules are selected.
+        if (rules.Count == 0)
+        {
+            var dupTyped = deck.Where(c => c.Type > 0).GroupBy(c => c.Type).Sum(g => Math.Max(0, g.Count() - 1));
+            score -= dupTyped * 2.5;
+            var onesCount = deck.Sum(c => new[] { c.U, c.R, c.D, c.L }.Count(v => v == 1));
+            if (onesCount >= 4) score -= (onesCount - 3) * 1.5;
+        }
 
         if (rules.Contains("逆转")) reasons.Add("低边值适配逆转");
         if (rules.Contains("王牌杀手"))
@@ -352,6 +406,44 @@ public static class DeckRecommender
         if (!rules.Contains("秩序")) return byStrength;
         // Under Order, place a solid mid-high opener first, keep highest-star finisher for mid/late swing.
         return [byStrength[1], byStrength[3], byStrength[0], byStrength[2], byStrength[4]];
+    }
+
+    private static CatalogCard[] SelectDiverseCandidates(
+        List<(CatalogCard Card, double Score)> bucket,
+        IReadOnlyList<string> ruleSet,
+        int topOverall,
+        int perCorner,
+        int maxTotal)
+    {
+        if (bucket.Count <= maxTotal) return bucket.Select(x => x.Card).ToArray();
+        var chosen = new List<CatalogCard>(maxTotal);
+        var seen = new HashSet<int>();
+
+        void AddCard(CatalogCard c)
+        {
+            if (chosen.Count < maxTotal && seen.Add(c.Id)) chosen.Add(c);
+        }
+
+        foreach (var item in bucket.Take(topOverall)) AddCard(item.Card);
+
+        for (var corner = 0; corner < 4; corner++)
+        {
+            var cIdx = corner;
+            var bestForCorner = bucket
+                .Select(x => (x.Card, x.Score, Eff: EffectiveSides(x.Card, ruleSet)))
+                .OrderByDescending(x => x.Eff[cIdx] >= 8 && x.Eff[(cIdx + 1) % 4] >= 8 ? 1 : 0)
+                .ThenByDescending(x => x.Eff[cIdx] + x.Eff[(cIdx + 1) % 4])
+                .ThenByDescending(x => x.Score)
+                .Take(perCorner);
+            foreach (var item in bestForCorner) AddCard(item.Card);
+        }
+
+        foreach (var item in bucket)
+        {
+            if (chosen.Count >= maxTotal) break;
+            AddCard(item.Card);
+        }
+        return chosen.ToArray();
     }
 
     private static IEnumerable<CatalogCard[]> Combinations(CatalogCard[] items, int count)
@@ -439,7 +531,35 @@ public sealed class DeckRecommendClient : IDisposable
                     }
 
                     if (validDecks.Count > 0)
-                        return new DeckRecommendReport(validDecks.ToArray(), "TTC Siren 模拟推荐", "");
+                    {
+                        var limit = Math.Clamp(topN, 1, 5);
+                        var localBalanced = DeckRecommender.RecommendLocal(ownedCards, oppCards, tacticalRules, 1);
+                        if (localBalanced.Length > 0)
+                        {
+                            var localSet = localBalanced[0].CardIds.ToHashSet();
+                            if (!validDecks.Any(d => d.CardIds.All(localSet.Contains)))
+                            {
+                                var taggedLocal = localBalanced[0] with { Source = "本地四角9/A均衡推荐" };
+                                var topHasNinePlus = validDecks[0].CardIds.Any(id =>
+                                    catalogById.TryGetValue(id, out var card) && (card.U >= 9 || card.R >= 9 || card.D >= 9 || card.L >= 9));
+                                var promoteLocal = tacticalRules.Length == 0 || (!tacticalRules.Contains("逆转") && !topHasNinePlus);
+                                if (promoteLocal)
+                                {
+                                    validDecks.Insert(0, taggedLocal);
+                                    if (validDecks.Count > limit) validDecks.RemoveAt(validDecks.Count - 1);
+                                }
+                                else if (validDecks.Count >= limit)
+                                {
+                                    validDecks[^1] = taggedLocal;
+                                }
+                                else
+                                {
+                                    validDecks.Add(taggedLocal);
+                                }
+                            }
+                        }
+                        return new DeckRecommendReport(validDecks.ToArray(), "TTC Siren 模拟 + 本地四角均衡", "");
+                    }
                     backendError = "服务端未返回合法卡组";
                 }
                 else

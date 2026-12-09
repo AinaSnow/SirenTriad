@@ -137,14 +137,14 @@ Check(MoveRequest.From(unknown, true, 3, [1, 2, 3, 4, 5]).NpcIds.Length == 5,
     "explicit PvP meta opponent pool is transmitted when opponent has hidden cards");
 Check(MoveRequest.From(blue, true, 3, [1, 2, 3, 4, 5]).NpcIds.Length == 0,
     "PvP All-Open match with no hidden opponent cards sends empty opponent pool");
-Check(OwnerResolver.ShouldWaitForPvpTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(500)),
-    "PvP turn waits for clock to reappear during opponent flip animation");
-Check(!OwnerResolver.ShouldWaitForPvpTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: 92, TimeSpan.FromMilliseconds(500)),
-    "PvP turn proceeds immediately once local player clock is active");
-Check(!OwnerResolver.ShouldWaitForPvpTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(2600)),
-    "PvP clock wait falls back safely after 2.5s cap");
-Check(!OwnerResolver.ShouldWaitForPvpTurnClock(false, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(100)),
-    "NPC match never waits for PvP clock");
+Check(OwnerResolver.ShouldWaitForTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(500)),
+    "timed match (PvP or Battlehall tournament NPC) waits for clock to reappear during opponent flip animation");
+Check(!OwnerResolver.ShouldWaitForTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: 92, TimeSpan.FromMilliseconds(500)),
+    "timed match proceeds immediately once local player clock is active");
+Check(!OwnerResolver.ShouldWaitForTurnClock(true, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(2600)),
+    "timed match clock wait falls back safely after 2.5s cap");
+Check(!OwnerResolver.ShouldWaitForTurnClock(false, placed: 2, owner: 1, currentTurn: 1, activeTurnSecondsLeft: null, TimeSpan.FromMilliseconds(100)),
+    "untimed NPC match never waits for turn clock");
 Check(Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 12, true) - 8.0) < 0.01
     && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, 4, true) - 0.5) < 0.01
     && Math.Abs(OwnerResolver.ComputeEffectiveThinkSeconds(10.0, null, true) - 5.0) < 0.01
@@ -209,6 +209,37 @@ Check(revRecs.Length == 1 && revRecs[0].CardIds.All(id => sampleMap[id].U + samp
 var ascRecs = DeckRecommender.RecommendLocal(samplePool, samplePool, ["同类强化"], topN: 1);
 Check(ascRecs.Length == 1 && ascRecs[0].CardIds.Count(id => sampleMap[id].Type == 1) >= 3,
     "Ascension recommendation clusters matching card types");
+
+// Regression for real Battlehall Flichoirel deck flaw: recommender must prefer 9/A edges and 4-corner spread
+// over a max-8 deck stacking 4x D8/L8 cards (#251/#53/#383/#336 style).
+var flichoirelOpp = new CatalogCard[]
+{
+    MakeCard(101, 3, 9, 3, 9, 5), MakeCard(102, 8, 6, 8, 6, 4), MakeCard(103, 4, 7, 8, 7, 3),
+    MakeCard(104, 7, 8, 4, 2, 3), MakeCard(105, 5, 1, 7, 8, 3), MakeCard(106, 7, 1, 5, 8, 3),
+    MakeCard(107, 6, 6, 5, 6, 3),
+};
+var skewedOwned = new CatalogCard[]
+{
+    // Stacked max-8 D8/L8 trap (mirrors user's 0.1.8 active deck)
+    MakeCard(251, 6, 8, 8, 8, 5, 2),
+    MakeCard(53,  8, 1, 8, 8, 4, 1),
+    MakeCard(383, 4, 2, 8, 8, 3, 0),
+    MakeCard(90,  4, 8, 8, 1, 3, 0),
+    MakeCard(336, 4, 1, 8, 8, 3, 1),
+    // Genuine 9/A + 4-corner balanced cards
+    MakeCard(501, 9, 10, 4, 3, 5, 0), // UR 9/A
+    MakeCard(502, 4, 9, 9, 2, 4, 0),  // RD 9/9
+    MakeCard(503, 8, 8, 4, 2, 3, 0),  // UR 8/8
+    MakeCard(504, 2, 4, 8, 8, 3, 0),  // DL 8/8
+    MakeCard(505, 8, 2, 4, 8, 3, 0),  // LU 8/8
+};
+var skewedMap = skewedOwned.ToDictionary(c => c.Id);
+var balancedRecs = DeckRecommender.RecommendLocal(skewedOwned, flichoirelOpp, [], topN: 1);
+Check(balancedRecs.Length == 1
+    && balancedRecs[0].CardIds.Contains((ushort)501)
+    && balancedRecs[0].CardIds.Contains((ushort)502)
+    && balancedRecs[0].CardIds.Sum(id => new[] { skewedMap[id].U, skewedMap[id].R, skewedMap[id].D, skewedMap[id].L }.Count(v => v >= 9)) >= 3,
+    "deck recommender prefers 9/A and 4-corner coverage over stacked D8/L8 max-8 deck");
 
 // Battlehall Room Matching automation policy checks
 var t0 = new DateTime(2026, 12, 8, 12, 0, 0, DateTimeKind.Utc);
