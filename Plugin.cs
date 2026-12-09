@@ -229,14 +229,14 @@ public sealed class Plugin : IDalamudPlugin
 
             var preview = selectedNpc == null
                 ? "无匹配 NPC"
-                : $"{selectedNpc.Name}（牌库 {selectedNpc.CardIds.Length} 张{(selectedNpc.FixedRules.Length > 0 ? " | " + string.Join("、", selectedNpc.FixedRules) : "")}）";
-            ImGui.SetNextItemWidth(380);
+                : FormatNpcOption(selectedNpc);
+            ImGui.SetNextItemWidth(420);
             if (ImGui.BeginCombo("目标 NPC", preview))
             {
                 foreach (var npc in filteredNpcs)
                 {
                     var isSel = selectedNpc?.TriadRowId == npc.TriadRowId;
-                    var itemLabel = $"{npc.Name}（{npc.CardIds.Length}张{(npc.FixedRules.Length > 0 ? " | " + string.Join("、", npc.FixedRules) : "")}）###npc_{npc.TriadRowId}";
+                    var itemLabel = $"{FormatNpcOption(npc)}###npc_{npc.TriadRowId}";
                     if (ImGui.Selectable(itemLabel, isSel))
                         SelectNpc(npc);
                     if (isSel) ImGui.SetItemDefaultFocus();
@@ -427,6 +427,13 @@ public sealed class Plugin : IDalamudPlugin
         if (!ImGui.Combo(label, ref uiIndex, OptionalDeckSlotItems)) return false;
         storedSlot = uiIndex - 1;
         return true;
+    }
+
+    private static string FormatNpcOption(CatalogNpc npc)
+    {
+        var tag = npc.Tag.Length > 0 ? $" [{npc.Tag}]" : "";
+        var rulesSuffix = npc.FixedRules.Length > 0 ? " | " + string.Join("、", npc.FixedRules) : "";
+        return $"{npc.Name}{tag}（{npc.CardIds.Length}张{rulesSuffix}）";
     }
 
     private static string Owner(int owner) => owner == 1 ? "蓝" : owner == 2 ? "红" : "未知";

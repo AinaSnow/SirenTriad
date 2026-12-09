@@ -2,7 +2,7 @@
   "Author": "AinaSnow",
   "Name": "Siren Triad · 幻卡助手",
   "InternalName": "SirenTriad",
-  "AssemblyVersion": "0.1.7.0",
+  "AssemblyVersion": "0.1.8.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "LoadRequiredState": 0,

@@ -19,7 +19,13 @@ public sealed record CatalogCard(
     private static string Fmt(int v) => v == 10 ? "A" : v.ToString();
 }
 
-public sealed record CatalogNpc(uint TriadRowId, string Name, int[] CardIds, string[] FixedRules);
+public sealed record CatalogNpc(
+    uint TriadRowId,
+    string Name,
+    int[] CardIds,
+    string[] FixedRules,
+    string Tag = "",
+    bool IsOpenTournamentBot = false);
 
 public sealed record RecommendedDeck(
     ushort[] CardIds,
