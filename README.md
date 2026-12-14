@@ -20,8 +20,8 @@ Dalamud API 15 / .NET 10 通用幻卡插件。读取当前对局，调用本机 
 
 ## 使用
 
-1. 运行已有引擎 `C:\Users\AinaSnow\Downloads\engine\TTC_Siren.exe`，保持服务运行。
-2. 在 Dalamud 开发插件设置中添加本项目构建出的 DLL 的完整路径：`E:\SapphireServer\Dalamud Dev\SirenTriad\bin\Release\SirenTriad.dll`。同目录保留 `SirenTriad.json`。也可将 `dist` 下 ZIP 解压到独立开发插件目录后添加 DLL。
+1. 运行本机 `TTC_Siren.exe`（见 [TTC_Siren](https://github.com/AinaSnow/TTC_Siren)），保持服务运行。
+2. 通过自定义插件源安装，或在 Dalamud 开发插件设置中添加本项目构建出的 `bin/Release/SirenTriad.dll`（同目录保留 `SirenTriad.json`）。也可将 `dist` 下 ZIP 解压到独立开发插件目录后添加 DLL。
 3. 游戏内 `/siren` 打开窗口；服务默认 `http://127.0.0.1:5000`。
 4. 手动向任意 NPC 或玩家发起幻卡对战，完成选牌。先检查窗口中的我方颜色、规则、棋盘和手牌是否与游戏一致。
 5. 点击“打出推荐牌”单步出牌，或勾选“自动出牌（本次加载）”。每次加载默认关闭；`/siren stop` 可停止。
